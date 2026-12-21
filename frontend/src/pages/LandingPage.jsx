@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowRight,
@@ -19,7 +19,8 @@ import { Link } from "../utils/router";
 import { useAuth } from "../context/AuthContext";
 import BrandLogo from "../components/ui/BrandLogo";
 import AIOrb3D from "../components/interview/AIOrb3D";
-import DroneCampusIntro from "../components/landing/DroneCampusIntro";
+import GenZIntroOverlay from "../components/landing/GenZIntroOverlay";
+import InterviewerDemoSection from "../components/interview/InterviewerDemoSection";
 import LiveSimulationShowcase from "../components/landing/LiveSimulationShowcase";
 
 const FEATURE_CARDS = [
@@ -86,21 +87,46 @@ const WORKFLOW_STEPS = [
 
 export default function LandingPage() {
   const { user } = useAuth();
-  const [entered, setEntered] = useState(() => sessionStorage.getItem("drone_intro_entered") === "1");
+  const hasSectionHash =
+    typeof window !== "undefined" && Boolean(window.location.hash && window.location.hash.length > 1);
+  const [entered, setEntered] = useState(
+    () => hasSectionHash || sessionStorage.getItem("genz_intro_entered") === "1"
+  );
+  const [mountLanding, setMountLanding] = useState(() => entered);
+  const behindRef = useRef(null);
+
+  useEffect(() => {
+    if (behindRef.current) {
+      behindRef.current.inert = !entered;
+    }
+    if (entered && mountLanding && window.location.hash) {
+      const target = document.querySelector(window.location.hash);
+      if (target) target.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [entered, mountLanding]);
 
   const handleEntered = () => {
-    sessionStorage.setItem("drone_intro_entered", "1");
+    sessionStorage.setItem("genz_intro_entered", "1");
+    setMountLanding(true);
     setEntered(true);
   };
 
   const replayIntro = () => {
-    sessionStorage.removeItem("drone_intro_entered");
+    sessionStorage.removeItem("genz_intro_entered");
     setEntered(false);
   };
 
   return (
-    <div className="min-h-screen bg-[#090B0E] text-white relative overflow-hidden">
-      {!entered && <DroneCampusIntro onEntered={handleEntered} />}
+    <div className="min-h-screen bg-[#090B0E] text-white relative overflow-x-clip">
+      {!entered && (
+        <GenZIntroOverlay
+          onFinaleSettled={() => setMountLanding(true)}
+          onComplete={handleEntered}
+        />
+      )}
+
+      {mountLanding && (
+        <div ref={behindRef} aria-hidden={!entered}>
 
       {/* Subtle architectural grid & ambient lime/violet aura animations */}
       <div className="fixed inset-0 cyber-grid opacity-80 pointer-events-none" />
@@ -152,7 +178,7 @@ export default function LandingPage() {
               className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full border border-white/15 bg-white/[0.04] text-[#C8FF32] hover:bg-[#C8FF32] hover:text-[#090B0E] hover:border-[#C8FF32] transition-all"
             >
               <Compass className="w-3.5 h-3.5" />
-              Replay Drone Intro
+              Replay Intro
             </button>
             {user ? (
               <Link to="/dashboard" className="btn-primary text-xs sm:text-sm px-4 py-2">
@@ -333,6 +359,9 @@ export default function LandingPage() {
         </div>
       </section>
 
+      {/* Interactive 3D Interviewer Demo & Simulation */}
+      <InterviewerDemoSection />
+
       {/* How It Works */}
       <LiveSimulationShowcase />
 
@@ -420,9 +449,23 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <footer className="relative z-10 border-t border-white/[0.08] py-8 px-4 sm:px-8 text-center text-xs text-[#9CA3AF]">
-        PLACEMENT AI — Smart Campus &amp; Education AI Interview Ecosystem · Built for SRIT Hackathon
-      </footer>
+          <footer className="relative z-10 bg-[#0D1016] border-t border-white/[0.08] py-8 px-4 sm:px-8 text-xs text-[#B4BCC9]">
+            <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
+              <p>
+                PLACEMENT AI — Smart Campus &amp; Education AI Interview Ecosystem · Built for SRIT
+                Hackathon
+              </p>
+              <button
+                type="button"
+                onClick={replayIntro}
+                className="text-[#B9ADFF] underline hover:text-[#C8FF32] font-semibold min-h-[44px] px-2"
+              >
+                Replay intro
+              </button>
+            </div>
+          </footer>
+        </div>
+      )}
     </div>
   );
 }

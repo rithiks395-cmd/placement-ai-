@@ -13,19 +13,26 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Award, Camera, CheckCircle2, Download, Sparkles, AlertTriangle } from "lucide-react";
+import { Award, Camera, CheckCircle2, Download, Loader2, Mail, QrCode, Sparkles, AlertTriangle } from "lucide-react";
 import DashboardLayout from "../layouts/DashboardLayout";
+import QRCodeCard from "../components/common/QRCodeCard";
 import { GlassStatCard, PageReveal } from "../animations/MotionPrimitives";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { Link, useNavigate, useParams } from "../utils/router";
 
 export default function InterviewReportPage() {
   const { sessionId } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [reportsList, setReportsList] = useState([]);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(false);
+  const [qrData, setQrData] = useState(null);
+  const [showQr, setShowQr] = useState(false);
+  const [emailStatus, setEmailStatus] = useState(null);
+  const [sendingEmail, setSendingEmail] = useState(false);
 
   useEffect(() => {
     setLoading(true);
@@ -72,6 +79,71 @@ export default function InterviewReportPage() {
       );
     } finally {
       setDownloading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!detail?.session?.id) return;
+    try {
+      const saved = sessionStorage.getItem(`placement_ai_delivery_${detail.session.id}`);
+      if (saved) {
+        setEmailStatus(JSON.parse(saved));
+        return;
+      }
+      if (!detail.is_demo && detail.session.id !== "demo") {
+        api
+          .get("/reports/smtp/status")
+          .then((s) => {
+            if (!s.configured) {
+              setEmailStatus({
+                status: "smtp_not_configured",
+                recipient: s.recipient_email || user?.email || "",
+                detail:
+                  "SMTP_HOST is not set yet. Add Gmail App Password in Settings to auto-email PDF reports on interview completion.",
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [detail?.session?.id, detail?.is_demo, user?.email]);
+
+  const handleTogglePhoneQr = async () => {
+    if (!detail?.session?.id || detail.is_demo) return;
+    if (showQr) {
+      setShowQr(false);
+      return;
+    }
+    try {
+      const res = await api.get(`/reports/${detail.session.id}/mobile-qr`);
+      setQrData(res);
+      setShowQr(true);
+    } catch (err) {
+      setEmailStatus({ status: "failed", detail: err.message });
+    }
+  };
+
+  const handleSendEmail = async () => {
+    if (!detail?.session?.id || detail.is_demo) return;
+    setSendingEmail(true);
+    try {
+      const res = await api.post(`/reports/${detail.session.id}/email`, {
+        mobile_base_url: window.location.origin,
+      });
+      setEmailStatus(res.email_delivery || null);
+      if (res.mobile_path) {
+        setQrData((prev) => ({
+          ...(prev || {}),
+          mobile_path: res.mobile_path,
+          token: res.token,
+        }));
+      }
+    } catch (err) {
+      setEmailStatus({ status: "failed", detail: err.message });
+    } finally {
+      setSendingEmail(false);
     }
   };
 
@@ -170,13 +242,89 @@ export default function InterviewReportPage() {
               type="button"
               onClick={handleDownloadPdf}
               disabled={downloading}
-              className="btn-primary text-xs sm:text-sm"
+              className="btn-primary text-xs sm:text-sm min-h-[44px]"
             >
               <Download className="w-4 h-4" />
               {downloading ? "Generating PDF..." : "Export PDF Report"}
             </button>
+            {!detail?.is_demo && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleTogglePhoneQr}
+                  className="btn-secondary text-xs sm:text-sm min-h-[44px] border-[#9D8CFF]/45 text-[#B9ADFF]"
+                >
+                  <QrCode className="w-4 h-4 text-[#9D8CFF]" />
+                  {showQr ? "Hide Phone QR" : "Phone QR PDF"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendEmail}
+                  disabled={sendingEmail}
+                  className="btn-secondary text-xs sm:text-sm min-h-[44px]"
+                >
+                  {sendingEmail ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#C8FF32]" />
+                  ) : (
+                    <Mail className="w-4 h-4 text-[#82F7D8]" />
+                  )}
+                  Email to {user?.email || "Account"}
+                </button>
+              </>
+            )}
           </div>
         </div>
+
+        {emailStatus && (
+          <div
+            className={`rounded-2xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
+              emailStatus.status === "sent"
+                ? "bg-[#82F7D8]/12 border-[#82F7D8]/40 text-[#82F7D8]"
+                : emailStatus.status === "failed"
+                ? "bg-[#FDA4AF]/12 border-[#FDA4AF]/40 text-[#FDA4AF]"
+                : "bg-[#9D8CFF]/12 border-[#9D8CFF]/40 text-[#D5DAE3]"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Mail className="w-4 h-4 shrink-0" />
+              <span>{emailStatus.detail}</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {emailStatus.status === "smtp_not_configured" && (
+                <>
+                  <Link
+                    to="/settings"
+                    className="px-3 py-1 rounded-full bg-[#C8FF32] text-[#090B0E] font-bold hover:brightness-105"
+                  >
+                    Enable Auto-Email in Settings
+                  </Link>
+                  <a
+                    href={`mailto:${encodeURIComponent(emailStatus.recipient || user?.email || "")}?subject=${encodeURIComponent(
+                      `PLACEMENT AI Report (${Math.round(report?.overall_score || 0)}/100) — ${session?.role_title || "Interview"}`
+                    )}&body=${encodeURIComponent(
+                      `Candidate: ${user?.full_name || "Student"}\nOverall Score: ${Math.round(report?.overall_score || 0)}/100\nVerdict: ${report?.readiness_verdict || ""}\n\nSummary:\n${report?.executive_summary || ""}`
+                    )}`}
+                    className="px-3 py-1 rounded-full bg-white/10 text-white hover:bg-white/20 font-semibold"
+                  >
+                    Open Mail App
+                  </a>
+                </>
+              )}
+              {emailStatus.recipient && (
+                <span className="font-mono text-[11px] text-white">{emailStatus.recipient}</span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showQr && qrData?.mobile_path && (
+          <QRCodeCard
+            relativePath={qrData.mobile_path}
+            title="Scan to Open & Download Report PDF on Your Phone"
+            subtitle={`Prepared for ${qrData.recipient_email || user?.email || "candidate"} — opens cleanly on mobile without extra sign-in.`}
+            accentLabel="Mobile PDF"
+          />
+        )}
 
         {/* 5 Rubric Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
@@ -193,9 +341,9 @@ export default function InterviewReportPage() {
             <h3 className="text-base font-bold text-white mb-2">5-Axis Competency Radar</h3>
             <div className="h-72">
               <ResponsiveContainer width="100%" height="100%">
-                <RadarChart data={radarData}>
+                <RadarChart data={radarData} outerRadius="66%" margin={{ top: 10, right: 32, bottom: 10, left: 32 }}>
                   <PolarGrid stroke="rgba(255,255,255,0.14)" />
-                  <PolarAngleAxis dataKey="metric" stroke="#9CA3AF" fontSize={11} />
+                  <PolarAngleAxis dataKey="metric" stroke="#B4BCC9" tick={{ fontSize: 10 }} />
                   <PolarRadiusAxis domain={[0, 100]} stroke="rgba(255,255,255,0.22)" fontSize={10} />
                   <Radar
                     name="Score"
@@ -254,8 +402,13 @@ export default function InterviewReportPage() {
               </p>
             </div>
             {visualMetrics.camera_enabled && (visualMetrics.samples_analyzed || 0) > 0 && (
-              <div className="px-3.5 py-1.5 rounded-full bg-[#C8FF32]/15 border border-[#C8FF32]/35 text-xs font-bold text-[#C8FF32]">
-                Visual Score: {Math.round(visualMetrics.overall_visual_score || 0)}/100 ({visualMetrics.samples_analyzed} frames)
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-3 py-1 rounded-full bg-[#C8FF32]/15 border border-[#C8FF32]/35 text-xs font-bold text-[#C8FF32]">
+                  Visual Score: {Math.round(visualMetrics.overall_visual_score || 0)}/100 ({visualMetrics.duration_tracked_seconds ? `${visualMetrics.duration_tracked_seconds}s · ` : ""}{visualMetrics.samples_analyzed} samples)
+                </span>
+                <span className="px-3 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[11px] font-mono text-[#82F7D8]">
+                  Eye Calibrated: {visualMetrics.eye_calibrated ? "Yes" : "No"}
+                </span>
               </div>
             )}
           </div>
@@ -264,11 +417,11 @@ export default function InterviewReportPage() {
             <div className="space-y-4">
               <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
                 {[
-                  ["Posture Stability", visualMetrics.posture_stability],
-                  ["Framing & Presence", visualMetrics.framing_presence],
-                  ["Eye-Line Alignment", visualMetrics.eye_camera_alignment],
-                  ["Lighting Clarity", visualMetrics.lighting_clarity],
-                  ["Face In-Frame", visualMetrics.face_detected_ratio],
+                  ["Head Posture (25%)", visualMetrics.posture_stability],
+                  ["Framing (20%)", visualMetrics.framing_presence],
+                  ["Eye Line (35%)", visualMetrics.eye_camera_alignment],
+                  ["Lighting (20%)", visualMetrics.lighting_clarity],
+                  ["Face Visible", visualMetrics.face_detected_ratio],
                 ].map(([label, val]) => (
                   <div key={label} className="rounded-xl bg-white/[0.04] border border-white/10 p-3.5">
                     <p className="text-[11px] text-[#9CA3AF]">{label}</p>

@@ -92,3 +92,38 @@ def decode_access_token(token: str) -> dict[str, Any]:
     if payload.get("exp", 0) < int(datetime.now(timezone.utc).timestamp()):
         raise ValueError("Token expired")
     return payload
+
+
+def create_action_token(
+    purpose: str,
+    subject: str,
+    extra: dict[str, Any] | None = None,
+    expires_minutes: int = 120,
+) -> str:
+    """Create a short-lived signed token for scoped QR mobile resume uploads & report links."""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload: dict[str, Any] = {
+        "sub": subject,
+        "role": f"action:{purpose}",
+        "purpose": purpose,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=expires_minutes)).timestamp()),
+        **(extra or {}),
+    }
+    if pyjwt is not None:
+        return pyjwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
+    header = {"alg": "HS256", "typ": "JWT"}
+    h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    sig = hmac.new(settings.secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{h_b64}.{p_b64}.{_b64url_encode(sig)}"
+
+
+def decode_action_token(token: str, expected_purpose: str) -> dict[str, Any]:
+    """Decode and validate a signed mobile action token for its exact purpose."""
+    payload = decode_access_token(token)
+    if payload.get("purpose") != expected_purpose:
+        raise ValueError("Token purpose mismatch")
+    return payload

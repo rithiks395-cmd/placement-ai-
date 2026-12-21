@@ -44,6 +44,15 @@ const DEFAULT_PROFILES = [
     default_personality: "strict",
     tagline: "Sharp analytical interviewer testing fundamentals and edge cases.",
   },
+  {
+    id: "founder",
+    name: "Rohan Kapoor",
+    role: "Co-Founder & VP Engineering",
+    gender: "male",
+    specialty: "Founder Culture & Bar-Raiser (Seaside Studio)",
+    default_personality: "technical",
+    tagline: "Product-minded founder evaluating ownership, tradeoffs, and velocity.",
+  },
 ];
 
 const DEFAULT_PERSONALITIES = [
@@ -82,12 +91,37 @@ export default function InterviewConfigPage() {
       interview_category: draft.interview_category || "mixed",
       difficulty: "adaptive",
       mode: "hybrid",
-      interviewer_profile: "male-hr",
+      interviewer_profile: "hr-1",
+      panel_profiles: ["hr-1"],
       interviewer_personality: "hr",
       target_duration_minutes: 15,
       total_questions: 6,
     };
   });
+
+  const togglePanelProfile = (id, defaultPers) => {
+    setForm((prev) => {
+      const cur = prev.panel_profiles || [prev.interviewer_profile];
+      const exists = cur.includes(id);
+      let next;
+      if (exists) {
+        if (cur.length === 1) return prev; // Keep at least 1 interviewer
+        next = cur.filter((x) => x !== id);
+      } else {
+        if (cur.length >= 3) {
+          next = [...cur.slice(1), id]; // Rolling cap of 3 panelists
+        } else {
+          next = [...cur, id];
+        }
+      }
+      return {
+        ...prev,
+        panel_profiles: next,
+        interviewer_profile: next[0],
+        interviewer_personality: next.length === 1 && defaultPers ? defaultPers : prev.interviewer_personality,
+      };
+    });
+  };
 
   useEffect(() => {
     Promise.all([
@@ -117,8 +151,11 @@ export default function InterviewConfigPage() {
     setError("");
     setLaunching(true);
     try {
+      const panel = form.panel_profiles?.length ? form.panel_profiles : [form.interviewer_profile];
       const configured = await api.post("/interviews/configure", {
         ...form,
+        interviewer_profile: panel[0],
+        panel_profiles: panel,
         resume_id: form.resume_id || null,
         job_role_id: form.job_role_id || null,
         target_duration_minutes: Number(form.target_duration_minutes),
@@ -134,6 +171,7 @@ export default function InterviewConfigPage() {
   };
 
   const launchSimulationDemo = () => {
+    const panel = form.panel_profiles?.length ? form.panel_profiles : [form.interviewer_profile];
     sessionStorage.setItem(
       "placement_ai_sim_config",
       JSON.stringify({
@@ -141,7 +179,8 @@ export default function InterviewConfigPage() {
         company_name: form.company_name || "Campus Placement Panel",
         interview_category: form.interview_category,
         mode: form.mode,
-        interviewer_profile: form.interviewer_profile,
+        interviewer_profile: panel[0],
+        panel_profiles: panel,
         interviewer_personality: form.interviewer_personality,
         target_duration_minutes: Number(form.target_duration_minutes),
       })
@@ -190,26 +229,37 @@ export default function InterviewConfigPage() {
             </div>
           )}
 
-          {/* 4 Human Interviewer Profile Cards */}
+          {/* Human Interviewer / Panel Selector (Pick 1, 2, or 3 Interviewers) */}
           <div className="space-y-2.5">
-            <label className="text-xs font-semibold uppercase tracking-wider text-[#9CA3AF] flex items-center gap-1.5">
-              <UserCheck className="w-3.5 h-3.5 text-[#C8FF32]" />
-              Select Human AI Interviewer
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-semibold uppercase tracking-wider text-[#9CA3AF] flex items-center gap-1.5">
+                <UserCheck className="w-3.5 h-3.5 text-[#C8FF32]" />
+                Select Interviewer Panel ({(form.panel_profiles || [form.interviewer_profile]).length} / 3 Selected)
+              </label>
+              <button
+                type="button"
+                onClick={() =>
+                  setForm((f) => ({
+                    ...f,
+                    interviewer_profile: "hr-1",
+                    panel_profiles: ["hr-1", "tech-1", "founder"],
+                  }))
+                }
+                className="text-[11px] font-bold px-3 py-1.5 rounded-full bg-[#C8FF32]/15 text-[#C8FF32] border border-[#C8FF32]/40 hover:bg-[#C8FF32] hover:text-[#090B0E] transition-colors"
+              >
+                + Use 3-Character Panel (HR + Tech + Founder)
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               {profiles.map((prof) => {
-                const active = form.interviewer_profile === prof.id;
+                const selectedPanel = form.panel_profiles || [form.interviewer_profile];
+                const panelIdx = selectedPanel.indexOf(prof.id);
+                const active = panelIdx !== -1;
                 return (
                   <button
                     key={prof.id}
                     type="button"
-                    onClick={() =>
-                      setForm({
-                        ...form,
-                        interviewer_profile: prof.id,
-                        interviewer_personality: prof.default_personality || form.interviewer_personality,
-                      })
-                    }
+                    onClick={() => togglePanelProfile(prof.id, prof.default_personality)}
                     className={`text-left rounded-2xl p-4 border transition-all ${
                       active
                         ? "bg-gradient-to-br from-[#C8FF32]/18 to-[#9D8CFF]/15 border-[#C8FF32] shadow-glow"
@@ -218,7 +268,7 @@ export default function InterviewConfigPage() {
                   >
                     <div className="flex items-center justify-between mb-1.5">
                       <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-white/[0.08] text-[#C8FF32]">
-                        {prof.specialty}
+                        {active ? `Panel #${panelIdx + 1}` : prof.specialty}
                       </span>
                       {active && <Check className="w-4 h-4 text-[#C8FF32]" />}
                     </div>
@@ -236,7 +286,7 @@ export default function InterviewConfigPage() {
             <label className="text-xs font-semibold uppercase tracking-wider text-[#9CA3AF]">
               Interviewer Personality Style
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               {personalities.map((pers) => {
                 const active = form.interviewer_personality === pers.id;
                 return (

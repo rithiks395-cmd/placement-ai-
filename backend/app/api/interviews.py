@@ -43,6 +43,7 @@ def _serialize_turn(t: InterviewTurn) -> dict:
         "difficulty_level": t.difficulty_level,
         "interviewer_emotion": getattr(t, "interviewer_emotion", "attentive") or "attentive",
         "conversational_reaction": getattr(t, "conversational_reaction", "") or "",
+        "speaker_profile_id": getattr(t, "speaker_profile_id", "hr-1") or "hr-1",
         "expected_concepts": t.expected_concepts or [],
         "answer_text": t.answer_text,
         "answer_mode": t.answer_mode,
@@ -77,7 +78,8 @@ def _serialize_session(s: InterviewSession, include_turns: bool = False) -> dict
         "interview_category": s.interview_category,
         "difficulty": s.difficulty,
         "mode": s.mode,
-        "interviewer_profile": getattr(s, "interviewer_profile", "male-hr") or "male-hr",
+        "interviewer_profile": getattr(s, "interviewer_profile", "hr-1") or "hr-1",
+        "panel_profiles": getattr(s, "interviewer_panel", None) or [getattr(s, "interviewer_profile", "hr-1") or "hr-1"],
         "interviewer_personality": getattr(s, "interviewer_personality", "hr") or "hr",
         "target_duration_minutes": getattr(s, "target_duration_minutes", 15) or 15,
         "total_questions": s.total_questions,
@@ -269,6 +271,12 @@ def configure_interview(
         if not res:
             raise HTTPException(status_code=404, detail="Selected resume not found.")
 
+    cleaned_panel = list(
+        dict.fromkeys([p for p in (payload.panel_profiles or []) if isinstance(p, str) and p.strip()])
+    )[:3]
+    if not cleaned_panel:
+        cleaned_panel = [payload.interviewer_profile]
+
     session = InterviewSession(
         user_id=current_user.id,
         resume_id=payload.resume_id,
@@ -281,7 +289,8 @@ def configure_interview(
         interview_category=payload.interview_category,
         difficulty=payload.difficulty,
         mode=payload.mode,
-        interviewer_profile=payload.interviewer_profile,
+        interviewer_profile=cleaned_panel[0],
+        interviewer_panel=cleaned_panel,
         interviewer_personality=payload.interviewer_personality,
         target_duration_minutes=payload.target_duration_minutes,
         total_questions=payload.total_questions,
@@ -336,7 +345,9 @@ async def start_interview(
 
     diff_alias = {"beginner": "easy", "intermediate": "medium", "advanced": "hard"}
     initial_diff = "medium" if session.difficulty == "adaptive" else diff_alias.get(session.difficulty, session.difficulty)
-    profile = get_profile_by_id(getattr(session, "interviewer_profile", "female-hr") or "female-hr")
+    panel = getattr(session, "interviewer_panel", None) or [getattr(session, "interviewer_profile", "hr-1") or "hr-1"]
+    active_speaker_id = panel[0]
+    profile = get_profile_by_id(active_speaker_id)
     engine = PlacementAIEngine(llm)
     try:
         q = await engine.generate_next_question(
@@ -351,7 +362,7 @@ async def start_interview(
             prior_turns=[],
             turn_number=1,
             total_questions=session.total_questions,
-            interviewer_name=profile["name"],
+            interviewer_name=f"{profile['name']} ({profile['role']})",
             interviewer_personality=getattr(session, "interviewer_personality", "hr") or "hr",
             candidate_name=current_user.full_name,
         )
@@ -370,6 +381,7 @@ async def start_interview(
         question_type=q.question_type,
         difficulty_level=q.difficulty_level,
         interviewer_emotion=getattr(q, "interviewer_emotion", "greeting") or "greeting",
+        speaker_profile_id=active_speaker_id,
         expected_concepts=q.expected_concepts,
     )
     session.status = "in_progress"
@@ -476,12 +488,17 @@ async def submit_answer(
             else session.difficulty
         )
         next_num = len(session.turns) + 1
+        panel = getattr(session, "interviewer_panel", None) or [getattr(session, "interviewer_profile", "hr-1") or "hr-1"]
+        next_speaker_id = panel[(next_num - 1) % len(panel)]
+        next_speaker_prof = get_profile_by_id(next_speaker_id)
+        speaker_personality = next_speaker_prof.get("default_personality") or personality
         critical_emotions = {"disapproving", "concerned", "serious", "skeptical", "corrective", "thoughtful"}
         eval_emotion = getattr(ev, "interviewer_emotion", "inquisitive") or "inquisitive"
         is_corrective = bool(ev.incorrect_info) or weighted < 62.0 or eval_emotion in critical_emotions
         reaction_prefix = (getattr(ev, "conversational_reaction", "") or "").strip()
 
-        if allow_follow_up and ev.should_follow_up and ev.follow_up_question:
+        if allow_follow_up and ev.should_follow_up and ev.follow_up_question and len(panel) == 1:
+            prev_speaker_id = getattr(pending_turn, "speaker_profile_id", panel[0]) or panel[0]
             fu_text = (
                 f"{reaction_prefix} {ev.follow_up_question.strip()}".strip()
                 if reaction_prefix
@@ -496,6 +513,7 @@ async def submit_answer(
                 difficulty_level=next_diff,
                 interviewer_emotion=fu_emotion,
                 conversational_reaction=reaction_prefix,
+                speaker_profile_id=prev_speaker_id,
                 expected_concepts=ev.follow_up_expected_concepts,
                 follow_up_triggered=True,
             )
@@ -516,11 +534,20 @@ async def submit_answer(
                 }
                 for t in session.turns
             ]
+            # Tailor category focus dynamically for multi-interviewer panels (HR -> Tech/Project -> Founder)
+            turn_category = session.interview_category
+            if len(panel) > 1:
+                if "hr" in next_speaker_id:
+                    turn_category = "hr"
+                elif "tech" in next_speaker_id:
+                    turn_category = "project_based" if resume_summary else "technical"
+                elif next_speaker_id == "founder":
+                    turn_category = "mixed"
             try:
                 nq = await engine.generate_next_question(
                     role_title=session.role_title,
                     company_name=session.company_name,
-                    interview_category=session.interview_category,
+                    interview_category=turn_category,
                     difficulty_level=next_diff,
                     experience_level=session.experience_level,
                     selected_skills=session.selected_skills or [],
@@ -529,8 +556,8 @@ async def submit_answer(
                     prior_turns=prior,
                     turn_number=next_num,
                     total_questions=session.total_questions,
-                    interviewer_name=profile["name"],
-                    interviewer_personality=personality,
+                    interviewer_name=f"{next_speaker_prof['name']} ({next_speaker_prof['role']})",
+                    interviewer_personality=speaker_personality,
                     candidate_name=current_user.full_name,
                 )
             except (AIConfigurationError, AIProviderError) as exc:
@@ -555,6 +582,7 @@ async def submit_answer(
                 difficulty_level=nq.difficulty_level,
                 interviewer_emotion=final_emotion,
                 conversational_reaction=transition,
+                speaker_profile_id=next_speaker_id,
                 expected_concepts=nq.expected_concepts,
             )
 
@@ -574,11 +602,24 @@ async def submit_answer(
     except AIProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    from app.core.config import get_settings
+    from app.services.report_delivery import send_session_report_to_user_email
+
+    delivery_bundle = send_session_report_to_user_email(
+        session_id=session.id,
+        user=current_user,
+        db=db,
+        mobile_base_url=get_settings().frontend_origin,
+    )
+
     return {
         "evaluated_turn": _serialize_turn(pending_turn),
         "next_turn": None,
         "farewell_message": FAREWELL_SPEECH,
         "session": _serialize_session(session, include_turns=True),
+        "email_delivery": delivery_bundle["email_delivery"],
+        "mobile_report_path": delivery_bundle["mobile_path"],
+        "mobile_report_token": delivery_bundle["token"],
     }
 
 
@@ -626,8 +667,22 @@ async def complete_interview(
         await _finalize_session(session, db, engine, current_user.id)
     except AIProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    from app.core.config import get_settings
+    from app.services.report_delivery import send_session_report_to_user_email
+
+    delivery_bundle = send_session_report_to_user_email(
+        session_id=session.id,
+        user=current_user,
+        db=db,
+        mobile_base_url=get_settings().frontend_origin,
+    )
+
     out = _serialize_session(session, include_turns=True)
     out["farewell_message"] = FAREWELL_SPEECH
+    out["email_delivery"] = delivery_bundle["email_delivery"]
+    out["mobile_report_path"] = delivery_bundle["mobile_path"]
+    out["mobile_report_token"] = delivery_bundle["token"]
     return out
 
 

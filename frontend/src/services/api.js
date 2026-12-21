@@ -26,9 +26,9 @@ export function setStoredToken(token) {
 export function getSessionLlmConfig() {
   try {
     const raw = sessionStorage.getItem(LLM_OVERRIDE_KEY);
-    return raw ? JSON.parse(raw) : { provider: "gemini", model: "gemini-2.5-flash", apiKey: "" };
+    return raw ? JSON.parse(raw) : { provider: "gemini", model: "gemini-flash-latest", apiKey: "" };
   } catch {
-    return { provider: "gemini", model: "gemini-2.5-flash", apiKey: "" };
+    return { provider: "gemini", model: "gemini-flash-latest", apiKey: "" };
   }
 }
 

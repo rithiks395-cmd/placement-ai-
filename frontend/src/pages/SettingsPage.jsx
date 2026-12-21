@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Check, Download, KeyRound, Lock, Shield, Sliders, Volume2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Download, KeyRound, Lock, Mail, Shield, Sliders, Volume2 } from "lucide-react";
 import DashboardLayout from "../layouts/DashboardLayout";
 import { PageReveal } from "../animations/MotionPrimitives";
 import { useAuth } from "../context/AuthContext";
@@ -16,12 +16,67 @@ export default function SettingsPage() {
 
   const initLlm = getSessionLlmConfig();
   const [provider, setProvider] = useState(initLlm.provider || "gemini");
-  const [model, setModel] = useState(initLlm.model || "gemini-2.5-flash");
+  const [model, setModel] = useState(initLlm.model || "gemini-flash-latest");
   const [apiKey, setApiKey] = useState(initLlm.apiKey || "");
+
+  const [smtp, setSmtp] = useState({
+    smtp_host: "",
+    smtp_port: 587,
+    smtp_user: "",
+    smtp_password: "",
+    smtp_use_tls: true,
+    configured: false,
+  });
+  const [savingSmtp, setSavingSmtp] = useState(false);
 
   const [passwords, setPasswords] = useState({ current: "", next: "" });
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
+
+  useEffect(() => {
+    api
+      .get("/reports/smtp/status")
+      .then((s) =>
+        setSmtp((prev) => ({
+          ...prev,
+          smtp_host: s.smtp_host || "",
+          smtp_port: s.smtp_port || 587,
+          smtp_user: s.smtp_user || "",
+          smtp_use_tls: s.smtp_use_tls ?? true,
+          configured: Boolean(s.configured),
+        }))
+      )
+      .catch(() => {});
+  }, []);
+
+  const handleSaveSmtp = async (e, sendTest = false) => {
+    e?.preventDefault?.();
+    setErr("");
+    setMsg("");
+    setSavingSmtp(true);
+    try {
+      const res = await api.post("/reports/smtp/config", {
+        ...smtp,
+        smtp_port: Number(smtp.smtp_port || 587),
+        smtp_from: smtp.smtp_user,
+        send_test_email: sendTest,
+      });
+      setSmtp((prev) => ({ ...prev, configured: Boolean(res.configured), smtp_password: "" }));
+      if (res.test_delivery) {
+        if (res.test_delivery.status === "sent") {
+          setMsg(res.test_delivery.detail);
+        } else {
+          setErr(res.test_delivery.detail);
+        }
+      } else {
+        setMsg("SMTP auto-email configuration saved.");
+      }
+    } catch (e2) {
+      setErr(e2.message || "Failed to save SMTP configuration.");
+    } finally {
+      setSavingSmtp(false);
+    }
+  };
 
   const savePreferences = async () => {
     setErr("");
@@ -195,6 +250,81 @@ export default function SettingsPage() {
           <button type="submit" className="btn-secondary text-xs">
             Apply Session AI Settings
           </button>
+        </form>
+
+        {/* Automatic Email Report Delivery (SMTP / Gmail App Password) */}
+        <form onSubmit={(e) => handleSaveSmtp(e, true)} className="glass-card rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <Mail className="w-4 h-4 text-[#82F7D8]" />
+              Automatic Email Report Delivery (SMTP / Gmail)
+            </h3>
+            <button
+              type="button"
+              onClick={() =>
+                setSmtp((prev) => ({
+                  ...prev,
+                  smtp_host: "smtp.gmail.com",
+                  smtp_port: 587,
+                  smtp_use_tls: true,
+                }))
+              }
+              className="text-[11px] font-semibold px-3 py-1 rounded-full bg-[#C8FF32]/15 text-[#C8FF32] border border-[#C8FF32]/35 hover:bg-[#C8FF32] hover:text-[#090B0E] transition-colors"
+            >
+              Preset: Gmail (`smtp.gmail.com`)
+            </button>
+          </div>
+          <p className="text-xs text-[#9CA3AF]">
+            Reports automatically email a PDF summary to{" "}
+            <strong className="text-white">{user?.email}</strong> right when an interview ends.{" "}
+            Status:{" "}
+            <span className={smtp.configured ? "text-[#82F7D8] font-semibold" : "text-[#FDA4AF] font-semibold"}>
+              {smtp.configured ? "Configured & Active" : "Not Configured Yet"}
+            </span>
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <input
+              type="text"
+              value={smtp.smtp_host}
+              onChange={(e) => setSmtp({ ...smtp, smtp_host: e.target.value })}
+              placeholder="SMTP Host (smtp.gmail.com)"
+              className="input-field text-xs"
+            />
+            <input
+              type="number"
+              value={smtp.smtp_port}
+              onChange={(e) => setSmtp({ ...smtp, smtp_port: e.target.value })}
+              placeholder="Port (587)"
+              className="input-field text-xs"
+            />
+            <input
+              type="email"
+              value={smtp.smtp_user}
+              onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })}
+              placeholder="Sender Email (your@gmail.com)"
+              className="input-field text-xs"
+            />
+            <input
+              type="password"
+              value={smtp.smtp_password}
+              onChange={(e) => setSmtp({ ...smtp, smtp_password: e.target.value })}
+              placeholder="16-char Gmail App Password"
+              className="input-field text-xs"
+            />
+          </div>
+          <div className="flex flex-wrap gap-3">
+            <button type="submit" disabled={savingSmtp} className="btn-primary text-xs">
+              {savingSmtp ? "Testing & Saving..." : `Save & Send Test Email to ${user?.email || "Account"}`}
+            </button>
+            <button
+              type="button"
+              disabled={savingSmtp}
+              onClick={() => handleSaveSmtp(null, false)}
+              className="btn-secondary text-xs"
+            >
+              Save Without Test
+            </button>
+          </div>
         </form>
 
         {/* Security & Privacy */}

@@ -61,6 +61,16 @@ class Settings(BaseModel):
     elevenlabs_voice_id_female: str = Field(default_factory=lambda: os.getenv("ELEVENLABS_VOICE_ID_FEMALE", "21m00Tcm4TlvDq8ikWAM"))
     elevenlabs_voice_id_male: str = Field(default_factory=lambda: os.getenv("ELEVENLABS_VOICE_ID_MALE", "TxGEqnHWrfWFTfGW9XjX"))
 
+    # Optional SMTP automatic report email delivery
+    smtp_host: str = Field(default_factory=lambda: os.getenv("SMTP_HOST", ""))
+    smtp_port: int = Field(default_factory=lambda: int(os.getenv("SMTP_PORT", "587")))
+    smtp_user: str = Field(default_factory=lambda: os.getenv("SMTP_USER", ""))
+    smtp_password: str = Field(default_factory=lambda: os.getenv("SMTP_PASSWORD", ""))
+    smtp_from: str = Field(default_factory=lambda: os.getenv("SMTP_FROM", ""))
+    smtp_use_tls: bool = Field(
+        default_factory=lambda: os.getenv("SMTP_USE_TLS", "true").lower() not in {"0", "false", "no"}
+    )
+
     max_resume_size_mb: int = int(os.getenv("MAX_RESUME_SIZE_MB", "5"))
     upload_dir: str = os.getenv(
         "UPLOAD_DIR", (BACKEND_DIR / "uploads").as_posix()

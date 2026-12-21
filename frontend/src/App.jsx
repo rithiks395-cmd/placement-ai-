@@ -6,6 +6,8 @@ import LandingPage from "./pages/LandingPage";
 import PitchShowcasePage from "./pages/PitchShowcasePage";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
+import MobileResumeUploadPage from "./pages/MobileResumeUploadPage";
+import MobileReportPage from "./pages/MobileReportPage";
 import StudentDashboardPage from "./pages/StudentDashboardPage";
 import ResumeAnalyserPage from "./pages/ResumeAnalyserPage";
 import JobRoleSelectionPage from "./pages/JobRoleSelectionPage";
@@ -48,6 +50,8 @@ export default function App() {
             <Route path="/pitch" element={<PitchShowcasePage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
+            <Route path="/mobile-upload" element={<MobileResumeUploadPage />} />
+            <Route path="/mobile-report" element={<MobileReportPage />} />
 
             <Route
               path="/dashboard"

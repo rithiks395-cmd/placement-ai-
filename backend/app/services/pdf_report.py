@@ -161,13 +161,17 @@ def generate_interview_report_pdf(
         vm = session_data.get("visual_metrics") or {}
         story.append(Paragraph("<b>Visual Body Language & Video Presence</b>", styles["Heading2"]))
         if vm.get("camera_enabled") and (vm.get("samples_analyzed") or 0) > 0:
+            eye_cal_text = "Yes" if vm.get("eye_calibrated") else "No"
+            vis_pct = vm.get("face_detected_ratio")
+            vis_str = f"{float(vis_pct):.0f}%" if vis_pct is not None else "N/A"
             story.append(
                 Paragraph(
                     f"Overall Visual Presence: <b>{vm.get('overall_visual_score', 0):.1f}/100</b> | "
-                    f"Posture Stability: <b>{vm.get('posture_stability', 0):.1f}%</b> | "
+                    f"Posture (head only): <b>{vm.get('posture_stability', 0):.1f}%</b> | "
                     f"Framing: <b>{vm.get('framing_presence', 0):.1f}%</b> | "
                     f"Eye-Line Alignment: <b>{vm.get('eye_camera_alignment', 0):.1f}%</b> | "
-                    f"Lighting: <b>{vm.get('lighting_clarity', 0):.1f}%</b>",
+                    f"Lighting: <b>{vm.get('lighting_clarity', 0):.1f}%</b> | "
+                    f"Face Visible: <b>{vis_str}</b> | Calibrated: <b>{eye_cal_text}</b>",
                     styles["Normal"],
                 )
             )
@@ -242,11 +246,19 @@ def generate_interview_report_pdf(
     ]
     vm = session_data.get("visual_metrics") or {}
     if vm.get("camera_enabled") and (vm.get("samples_analyzed") or 0) > 0:
+        eye_cal_text = "Yes" if vm.get("eye_calibrated") else "No"
+        vis_pct = vm.get("face_detected_ratio")
+        vis_str = f"{float(vis_pct):.0f}%" if vis_pct is not None else "N/A"
         all_lines.extend(
             [
-                (f"  Overall Visual Presence: {vm.get('overall_visual_score', 0):.1f}/100", 10, False),
                 (
-                    f"  Posture Stability: {vm.get('posture_stability', 0):.1f}%  |  "
+                    f"  Overall Visual Presence: {vm.get('overall_visual_score', 0):.1f}/100  |  "
+                    f"Face Visible: {vis_str}  |  Eye Calibrated: {eye_cal_text}",
+                    10,
+                    False,
+                ),
+                (
+                    f"  Posture (head only): {vm.get('posture_stability', 0):.1f}%  |  "
                     f"Framing: {vm.get('framing_presence', 0):.1f}%  |  "
                     f"Eye-Line: {vm.get('eye_camera_alignment', 0):.1f}%  |  "
                     f"Lighting: {vm.get('lighting_clarity', 0):.1f}%",

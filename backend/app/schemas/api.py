@@ -116,7 +116,18 @@ class InterviewConfigureRequest(BaseModel):
     interview_category: Literal["technical", "hr", "behavioural", "project_based", "mixed", "coding"] = "mixed"
     difficulty: Literal["beginner", "intermediate", "advanced", "easy", "medium", "hard", "adaptive"] = "adaptive"
     mode: Literal["voice", "text", "hybrid"] = "hybrid"
-    interviewer_profile: Literal["male-hr", "female-hr", "male-tech", "female-tech"] = "male-hr"
+    interviewer_profile: Literal[
+        "male-hr",
+        "female-hr",
+        "male-tech",
+        "female-tech",
+        "hr-1",
+        "hr-2",
+        "tech-1",
+        "tech-2",
+        "founder",
+    ] = "male-hr"
+    panel_profiles: list[str] = Field(default_factory=list)
     interviewer_personality: Literal["hr", "technical", "strict", "friendly"] = "hr"
     target_duration_minutes: int = Field(default=15, ge=5, le=60)
     total_questions: int = Field(default=6, ge=3, le=12)

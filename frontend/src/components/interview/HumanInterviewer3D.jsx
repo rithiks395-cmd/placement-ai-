@@ -1,910 +1,694 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { AlertTriangle, RefreshCw } from "lucide-react";
+import { resolveInterviewerProfile } from "../../utils/interviewerProfiles";
 
-const CHARACTER_APPEARANCE = {
-  "male-hr": {
-    skin: 0xc58863,
-    skinShadow: 0xa86e4c,
-    hair: 0x171517,
-    suit: 0x13264a, // Formal tailored navy-blue suit
-    shirt: 0xf8fafc, // Crisp white collared shirt
-    tie: 0x2456b8, // Executive cobalt-navy silk tie
-    pocketSquare: 0xf1f5f9,
-    iris: 0x2b1c14,
-    lips: 0x9b5f54,
-    glasses: false,
-    gender: "male",
-    beardShadow: true,
-  },
-  "female-hr": {
-    skin: 0xd59f7e,
-    skinShadow: 0xb67e5f,
-    hair: 0x1c1718,
-    suit: 0x182542,
-    shirt: 0xf6f8fc,
-    tie: null,
-    pocketSquare: null,
-    iris: 0x3b2618,
-    lips: 0xb96868,
-    glasses: false,
-    gender: "female",
-    beardShadow: false,
-  },
-  "male-tech": {
-    skin: 0xdab08e,
-    skinShadow: 0xb98b6b,
-    hair: 0x1f1c20,
-    suit: 0x1f2739,
-    shirt: 0x141b2d,
-    tie: null,
-    pocketSquare: null,
-    iris: 0x332924,
-    lips: 0xa4665b,
-    glasses: true,
-    gender: "male",
-    beardShadow: true,
-  },
-  "female-tech": {
-    skin: 0xb87e5c,
-    skinShadow: 0x986243,
-    hair: 0x151316,
-    suit: 0x261f3d,
-    shirt: 0xeef2fa,
-    tie: null,
-    pocketSquare: 0xc4b5fd,
-    iris: 0x241914,
-    lips: 0xa85f62,
-    glasses: false,
-    gender: "female",
-    beardShadow: false,
-  },
+const EMOTION_MAP = {
+  friendly: { smile: 0.58, frown: 0, browInner: 0.25, browDown: 0, squint: 0.14, tilt: 0.03, nodBias: 0.03 },
+  greeting: { smile: 0.65, frown: 0, browInner: 0.28, browDown: 0, squint: 0.15, tilt: 0.04, nodBias: 0.04 },
+  approving: { smile: 0.55, frown: 0, browInner: 0.22, browDown: 0, squint: 0.12, tilt: 0.02, nodBias: 0.07 },
+  encouraging: { smile: 0.6, frown: 0, browInner: 0.26, browDown: 0, squint: 0.12, tilt: 0.03, nodBias: 0.05 },
+  attentive: { smile: 0.14, frown: 0, browInner: 0.12, browDown: 0, squint: 0.04, tilt: 0.01, nodBias: 0.04 },
+  neutral: { smile: 0.12, frown: 0, browInner: 0.08, browDown: 0, squint: 0, tilt: 0, nodBias: 0 },
+  inquisitive: { smile: 0.08, frown: 0, browInner: 0.52, browDown: 0, squint: 0.08, tilt: 0.1, nodBias: -0.02 },
+  thoughtful: { smile: 0.04, frown: 0, browInner: 0.22, browDown: 0.12, squint: 0.14, tilt: 0.07, nodBias: -0.03 },
+  skeptical: { smile: 0, frown: 0.35, browInner: 0.04, browDown: 0.55, squint: 0.42, tilt: -0.08, nodBias: -0.04 },
+  concerned: { smile: 0, frown: 0.45, browInner: 0.28, browDown: 0.42, squint: 0.22, tilt: 0.04, nodBias: 0.02 },
+  corrective: { smile: 0, frown: 0.4, browInner: 0.08, browDown: 0.52, squint: 0.28, tilt: -0.03, nodBias: -0.03 },
+  serious: { smile: 0, frown: 0.28, browInner: 0, browDown: 0.45, squint: 0.18, tilt: 0, nodBias: -0.02 },
+  disapproving: { smile: 0, frown: 0.68, browInner: 0, browDown: 0.72, squint: 0.32, tilt: -0.05, nodBias: -0.06 },
+  farewell: { smile: 0.72, frown: 0, browInner: 0.32, browDown: 0, squint: 0.18, tilt: 0.04, nodBias: 0.05 },
 };
 
-function lerp(a, b, t) {
-  return a + (b - a) * t;
+function findBone(root, patterns) {
+  let matched = null;
+  root.traverse((obj) => {
+    if (matched || !obj.isBone) return;
+    const name = (obj.name || "").toLowerCase();
+    for (const pat of patterns) {
+      if (pat.test(name)) {
+        matched = obj;
+        break;
+      }
+    }
+  });
+  return matched;
 }
 
-/**
- * Sculpts cranial sphere vertices subtly into realistic cheek bones, tapered jaw,
- * temple indentations, and forehead plane instead of a simple uniform sphere.
- */
-function buildSculptedHeadGeometry() {
-  const geo = new THREE.SphereGeometry(0.135, 44, 36);
-  const pos = geo.attributes.position;
-  for (let i = 0; i < pos.count; i += 1) {
-    let x = pos.getX(i);
-    let y = pos.getY(i);
-    let z = pos.getZ(i);
-
-    const ny = y / 0.135; // -1..1 top to bottom
-
-    // Smooth cosine contour instead of sharp boundaries (no jagged cheekbone ridges)
-    const templeFactor = Math.max(0, Math.sin(THREE.MathUtils.clamp((ny - 0.1) / 0.65, 0, 1) * Math.PI));
-    x *= 1 - templeFactor * 0.055;
-
-    if (ny < 0.05) {
-      const lowerT = THREE.MathUtils.clamp((-ny + 0.05) / 1.05, 0, 1);
-      const jawTaper = 1 - 0.34 * lowerT * lowerT;
-      x *= jawTaper;
-      if (z > 0) z *= 1 - 0.08 * lowerT;
+function disposeObject3D(obj) {
+  if (!obj) return;
+  obj.traverse((child) => {
+    if (child.geometry) {
+      child.geometry.dispose();
     }
-
-    if (ny > 0.25 && z > 0.05) {
-      const browSoft = THREE.MathUtils.clamp((ny - 0.25) / 0.6, 0, 1);
-      z *= 1 - browSoft * 0.04;
+    if (child.material) {
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      mats.forEach((mat) => {
+        if (!mat) return;
+        const texKeys = [
+          "map",
+          "normalMap",
+          "roughnessMap",
+          "metalnessMap",
+          "emissiveMap",
+          "aoMap",
+          "bumpMap",
+          "alphaMap",
+        ];
+        texKeys.forEach((k) => {
+          if (mat[k] && typeof mat[k].dispose === "function") {
+            mat[k].dispose();
+          }
+        });
+        mat.dispose();
+      });
     }
-
-    pos.setXYZ(i, x * 0.96, y * 1.12, z * 0.98);
-  }
-  geo.computeVertexNormals();
-  return geo;
+  });
 }
 
-function makeRoomWallTexture() {
+function createOfficeBackdropTexture(seasideWindow) {
   const canvas = document.createElement("canvas");
-  canvas.width = 512;
+  canvas.width = 1024;
   canvas.height = 512;
   const ctx = canvas.getContext("2d");
-  const bg = ctx.createLinearGradient(0, 0, 0, 512);
-  bg.addColorStop(0, "#131720");
-  bg.addColorStop(0.55, "#0d1017");
-  bg.addColorStop(1, "#080a0e");
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, 512, 512);
-  // Subtle executive architectural seam panels in neon lime accent
-  ctx.strokeStyle = "rgba(200, 255, 50, 0.08)";
-  ctx.lineWidth = 2;
-  for (let x = 64; x < 512; x += 128) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, 512);
-    ctx.stroke();
+
+  if (seasideWindow) {
+    // Founder sunlit coastal ocean studio backdrop with subtle soft bokeh blur feel
+    const sky = ctx.createLinearGradient(0, 0, 1024, 340);
+    sky.addColorStop(0, "#1C3554");
+    sky.addColorStop(0.55, "#4E86A8");
+    sky.addColorStop(1, "#9EE6D8");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 1024, 340);
+
+    const sun = ctx.createRadialGradient(780, 130, 18, 780, 130, 260);
+    sun.addColorStop(0, "rgba(255,248,215,0.88)");
+    sun.addColorStop(0.45, "rgba(200,255,50,0.22)");
+    sun.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = sun;
+    ctx.fillRect(0, 0, 1024, 340);
+
+    const sea = ctx.createLinearGradient(0, 320, 0, 512);
+    sea.addColorStop(0, "#2A8C85");
+    sea.addColorStop(1, "#102030");
+    ctx.fillStyle = sea;
+    ctx.fillRect(0, 320, 1024, 192);
+
+    ctx.fillStyle = "rgba(13,16,22,0.52)";
+    ctx.fillRect(0, 0, 96, 512);
+    ctx.fillRect(928, 0, 96, 512);
+    ctx.fillRect(509, 0, 6, 512);
+  } else {
+    // Warm modern executive studio backdrop (subtle daylight falloff + blurred architectural slats)
+    const wall = ctx.createLinearGradient(0, 0, 1024, 512);
+    wall.addColorStop(0, "#2A2B2E");
+    wall.addColorStop(0.55, "#3A3C42");
+    wall.addColorStop(1, "#1D222B");
+    ctx.fillStyle = wall;
+    ctx.fillRect(0, 0, 1024, 512);
+
+    const warmKey = ctx.createRadialGradient(260, 200, 30, 260, 200, 420);
+    warmKey.addColorStop(0, "rgba(244, 214, 178, 0.22)");
+    warmKey.addColorStop(1, "rgba(244, 214, 178, 0)");
+    ctx.fillStyle = warmKey;
+    ctx.fillRect(0, 0, 1024, 512);
+
+    const coolGlass = ctx.createRadialGradient(840, 220, 30, 840, 220, 380);
+    coolGlass.addColorStop(0, "rgba(155, 195, 240, 0.26)");
+    coolGlass.addColorStop(1, "rgba(155, 195, 240, 0)");
+    ctx.fillStyle = coolGlass;
+    ctx.fillRect(0, 0, 1024, 512);
+
+    ctx.fillStyle = "rgba(255,255,255,0.03)";
+    for (let x = 90; x < 940; x += 72) {
+      ctx.fillRect(x, 30, 5, 450);
+    }
   }
+
   const tex = new THREE.CanvasTexture(canvas);
-  tex.needsUpdate = true;
+  tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-/**
- * Executive Waist-Up 3D Human Corporate Interviewer Rig.
- * Transparent fallback when external photorealistic WebRTC API keys (Tavus/HeyGen/D-ID) are unconfigured.
- * Features formal navy-blue suit + white collared shirt on default Indian Male HR profile,
- * sculpted facial contour, natural blinking, eye contact saccades, real-time lip sync,
- * nodding while listening, and clear concerned/disapproving expressions on inaccurate replies.
- */
+function applyMorphWeight(meshList, keyPatterns, targetWeight) {
+  const clamped = THREE.MathUtils.clamp(targetWeight, 0, 1);
+  for (const mesh of meshList) {
+    const dict = mesh.morphTargetDictionary;
+    const infl = mesh.morphTargetInfluences;
+    if (!dict || !infl) continue;
+    for (const key of Object.keys(dict)) {
+      const low = key.toLowerCase();
+      if (keyPatterns.some((pat) => pat.test(low))) {
+        infl[dict[key]] = clamped;
+      }
+    }
+  }
+}
+
+/** Sets ONLY the first matching morph target per pattern list so stacked jaw/mouth shapes never over-open */
+function applyBestSingleMorph(meshList, orderedPatterns, targetWeight) {
+  const clamped = THREE.MathUtils.clamp(targetWeight, 0, 1);
+  for (const mesh of meshList) {
+    const dict = mesh.morphTargetDictionary;
+    const infl = mesh.morphTargetInfluences;
+    if (!dict || !infl) continue;
+    for (const pat of orderedPatterns) {
+      const key = Object.keys(dict).find((k) => pat.test(k.toLowerCase()));
+      if (key) {
+        infl[dict[key]] = clamped;
+        break;
+      }
+    }
+  }
+}
+
 export default function HumanInterviewer3D({
-  profileId = "male-hr",
-  interviewState = "idle", // idle | speaking | listening | thinking | processing | responding | interrupted
-  emotion = "attentive", // greeting | attentive | approving | thoughtful | inquisitive | skeptical | serious | concerned | disapproving | corrective | encouraging | farewell
+  profileId = "hr-1",
+  interviewState = "idle",
+  emotion = "friendly",
   lipSync = { open: 0, wide: 0, round: 0 },
   studentAmplitude = 0,
-  className = "",
 }) {
   const containerRef = useRef(null);
-  const stateRef = useRef(interviewState);
-  const emotionRef = useRef(emotion);
-  const lipRef = useRef(lipSync);
-  const studentAmpRef = useRef(studentAmplitude);
+  const stateRef = useRef({
+    interviewState,
+    emotion,
+    lipSync,
+    studentAmplitude,
+  });
+  stateRef.current = { interviewState, emotion, lipSync, studentAmplitude };
 
-  stateRef.current = interviewState;
-  emotionRef.current = emotion;
-  lipRef.current = lipSync;
-  studentAmpRef.current = studentAmplitude;
+  const profile = resolveInterviewerProfile(profileId);
+  const [loadState, setLoadState] = useState("loading"); // loading | ready | missing | webgl_error
+  const [loadError, setLoadError] = useState("");
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return undefined;
+    const host = containerRef.current;
+    if (!host) return undefined;
 
-    const appearance = CHARACTER_APPEARANCE[profileId] || CHARACTER_APPEARANCE["male-hr"];
-    const width = container.clientWidth || 720;
-    const height = container.clientHeight || 480;
+    let disposed = false;
+    let rafId = 0;
+    let resizeRaf = 0;
+    let renderer = null;
+    let scene = null;
+    let avatarRoot = null;
+    let resizeObserver = null;
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#090b0e");
-    scene.fog = new THREE.Fog("#090b0e", 4.5, 11);
+    setLoadState("loading");
+    setLoadError("");
 
-    const camera = new THREE.PerspectiveCamera(30, width / height, 0.1, 30);
-    camera.position.set(0, 1.37, 2.52);
-    camera.lookAt(0, 1.24, 0);
+    try {
+      const width = Math.max(host.clientWidth || 640, 220);
+      const height = Math.max(host.clientHeight || 400, 220);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.domElement.style.width = "100%";
-    renderer.domElement.style.height = "100%";
-    renderer.domElement.style.display = "block";
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+        powerPreference: "high-performance",
+      });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+      renderer.setSize(width, height);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.12;
+      host.innerHTML = "";
+      host.appendChild(renderer.domElement);
 
-    container.innerHTML = "";
-    container.appendChild(renderer.domElement);
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color("#22252A");
 
-    // ------------------------------------------------------------------
-    // 1. EXECUTIVE INTERVIEW BOARDROOM ENVIRONMENT
-    // ------------------------------------------------------------------
-    const roomGroup = new THREE.Group();
-    scene.add(roomGroup);
+      // Camera gets auto-framed right onto loaded avatar head & shoulders
+      const camera = new THREE.PerspectiveCamera(28, width / height, 0.08, 25);
+      camera.position.set(0, 1.48, 0.85);
+      camera.lookAt(0, 1.44, 0);
 
-    const backWall = new THREE.Mesh(
-      new THREE.PlaneGeometry(10, 6),
-      new THREE.MeshStandardMaterial({ map: makeRoomWallTexture(), roughness: 0.82, metalness: 0.08 })
-    );
-    backWall.position.set(0, 1.6, -1.65);
-    backWall.receiveShadow = true;
-    roomGroup.add(backWall);
-
-    // Warm architectural acoustic oak slats on left
-    const slatMat = new THREE.MeshStandardMaterial({ color: 0x38281f, roughness: 0.68 });
-    for (let i = 0; i < 9; i += 1) {
-      const slat = new THREE.Mesh(new THREE.BoxGeometry(0.08, 3.6, 0.06), slatMat);
-      slat.position.set(-2.35 + i * 0.16, 1.5, -1.56);
-      roomGroup.add(slat);
-    }
-
-    // Softly glowing glass boardroom partition on right with blurred dusk city bokeh
-    const glassFrame = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.4, 2.6),
-      new THREE.MeshPhysicalMaterial({
-        color: 0x161b26,
-        roughness: 0.18,
-        metalness: 0.1,
-        transmission: 0.25,
-        transparent: true,
-        opacity: 0.72,
-      })
-    );
-    glassFrame.position.set(1.55, 1.65, -1.55);
-    roomGroup.add(glassFrame);
-
-    const bokehColors = [0xc8ff32, 0x9d8cff, 0x82f7d8, 0xd4d4d8];
-    for (let i = 0; i < 14; i += 1) {
-      const dot = new THREE.Mesh(
-        new THREE.CircleGeometry(0.04 + (i % 3) * 0.02, 16),
-        new THREE.MeshBasicMaterial({
-          color: bokehColors[i % bokehColors.length],
-          transparent: true,
-          opacity: 0.24,
-        })
+      // Office / seaside softly lit backdrop plane
+      const bgTex = createOfficeBackdropTexture(profile.seasideWindow);
+      const backdrop = new THREE.Mesh(
+        new THREE.PlaneGeometry(5.8, 3.2),
+        new THREE.MeshBasicMaterial({ map: bgTex })
       );
-      dot.position.set(0.65 + (i % 5) * 0.42, 0.9 + Math.floor(i / 5) * 0.52, -1.58);
-      roomGroup.add(dot);
-    }
+      backdrop.position.set(0, 1.4, -1.65);
+      scene.add(backdrop);
 
-    // Matte Obsidian Conference Desk & Brushed Laptop
-    const desk = new THREE.Mesh(
-      new THREE.BoxGeometry(4.2, 0.08, 1.15),
-      new THREE.MeshStandardMaterial({ color: 0x12151c, roughness: 0.34, metalness: 0.25 })
-    );
-    desk.position.set(0, 0.52, 0.55);
-    desk.receiveShadow = true;
-    roomGroup.add(desk);
+      // Wooden desk positioned cleanly below torso cut
+      const deskMat = new THREE.MeshStandardMaterial({
+        color: profile.seasideWindow ? 0x624028 : 0x3f291b,
+        roughness: 0.45,
+        metalness: 0.06,
+      });
+      const desk = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.06, 0.8), deskMat);
+      desk.position.set(0, 0.96, 0.25);
+      desk.receiveShadow = true;
+      scene.add(desk);
 
-    const laptopBase = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, 0.015, 0.28),
-      new THREE.MeshStandardMaterial({ color: 0x2a2a30, metalness: 0.68, roughness: 0.28 })
-    );
-    laptopBase.position.set(-0.62, 0.57, 0.45);
-    laptopBase.rotation.y = 0.32;
-    roomGroup.add(laptopBase);
-
-    // ------------------------------------------------------------------
-    // 2. THREE-POINT CORPORATE PORTRAIT LIGHTING
-    // ------------------------------------------------------------------
-    const hemi = new THREE.HemisphereLight(0xf3f6ff, 0x161c28, 0.85);
-    scene.add(hemi);
-
-    const keyLight = new THREE.DirectionalLight(0xfff1e2, 1.85);
-    keyLight.position.set(0.95, 2.15, 2.65);
-    keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
-    scene.add(keyLight);
-
-    const fillLight = new THREE.DirectionalLight(0xcbe0ff, 0.95);
-    fillLight.position.set(-1.45, 1.65, 2.15);
-    scene.add(fillLight);
-
-    const faceRim = new THREE.DirectionalLight(0xfff8f0, 0.45);
-    faceRim.position.set(0, 1.2, 2.25);
-    scene.add(faceRim);
-
-    const rimLight = new THREE.PointLight(0xfacc15, 1.85, 6);
-    rimLight.position.set(-1.15, 2.0, -0.75);
-    scene.add(rimLight);
-
-    const warmAccent = new THREE.PointLight(0xf59e0b, 1.4, 5);
-    warmAccent.position.set(1.25, 1.7, -0.75);
-    scene.add(warmAccent);
-
-    // ------------------------------------------------------------------
-    // 3. TAILORED CORPORATE INTERVIEWER BODY (NAVY SUIT & WHITE SHIRT)
-    // ------------------------------------------------------------------
-    const skinMat = new THREE.MeshStandardMaterial({
-      color: appearance.skin,
-      roughness: 0.48,
-      metalness: 0.02,
-    });
-    const hairMat = new THREE.MeshStandardMaterial({
-      color: appearance.hair,
-      roughness: 0.62,
-      metalness: 0.1,
-    });
-    const suitMat = new THREE.MeshStandardMaterial({
-      color: appearance.suit,
-      roughness: 0.56,
-      metalness: 0.08,
-    });
-    const shirtMat = new THREE.MeshStandardMaterial({
-      color: appearance.shirt,
-      roughness: 0.46,
-      metalness: 0.02,
-    });
-
-    const bodyRoot = new THREE.Group();
-    bodyRoot.position.set(0, 0.42, 0.05);
-    scene.add(bodyRoot);
-
-    const torsoGroup = new THREE.Group();
-    bodyRoot.add(torsoGroup);
-
-    const shoulderWidth = appearance.gender === "male" ? 0.265 : 0.225;
-
-    // Structured Suit Jacket Torso
-    const torsoMesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(shoulderWidth, shoulderWidth * 0.78, 0.56, 32),
-      suitMat
-    );
-    torsoMesh.scale.set(1.0, 1.0, 0.62);
-    torsoMesh.position.y = 0.36;
-    torsoMesh.castShadow = true;
-    torsoGroup.add(torsoMesh);
-
-    const shoulderCap = new THREE.Mesh(
-      new THREE.SphereGeometry(shoulderWidth * 1.02, 28, 18),
-      suitMat
-    );
-    shoulderCap.scale.set(1.08, 0.33, 0.62);
-    shoulderCap.position.y = 0.62;
-    torsoGroup.add(shoulderCap);
-
-    // Crisp Dress Shirt V-Front & Spread Shirt Collars cleanly in front of jacket torso
-    const shirtPanel = new THREE.Mesh(new THREE.ConeGeometry(0.095, 0.28, 4), shirtMat);
-    shirtPanel.rotation.z = Math.PI;
-    shirtPanel.rotation.y = Math.PI / 4;
-    shirtPanel.scale.set(1.0, 1.0, 0.35);
-    shirtPanel.position.set(0, 0.555, 0.158);
-    torsoGroup.add(shirtPanel);
-
-    for (const side of [-1, 1]) {
-      // Shirt collar wings wrapping neck
-      const collarFlap = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.045, 0.025), shirtMat);
-      collarFlap.position.set(side * 0.036, 0.66, 0.105);
-      collarFlap.rotation.y = side * -0.45;
-      collarFlap.rotation.z = side * -0.25;
-      torsoGroup.add(collarFlap);
-
-      // Tailored suit jacket lapels
-      const lapel = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.29, 0.024), suitMat);
-      lapel.position.set(side * 0.075, 0.54, 0.168);
-      lapel.rotation.z = side * -0.24;
-      torsoGroup.add(lapel);
-    }
-
-    // Silk Tie for formal suit profiles
-    if (appearance.tie) {
-      const tieMat = new THREE.MeshStandardMaterial({ color: appearance.tie, roughness: 0.34, metalness: 0.15 });
-      const tieKnot = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.034, 0.024), tieMat);
-      tieKnot.position.set(0, 0.642, 0.174);
-      const tieBlade = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.22, 4), tieMat);
-      tieBlade.rotation.z = Math.PI;
-      tieBlade.rotation.y = Math.PI / 4;
-      tieBlade.scale.set(1, 1, 0.3);
-      tieBlade.position.set(0, 0.515, 0.171);
-      torsoGroup.add(tieKnot, tieBlade);
-    }
-
-    // Pocket square detail on left jacket chest
-    if (appearance.pocketSquare) {
-      const ps = new THREE.Mesh(
-        new THREE.BoxGeometry(0.036, 0.016, 0.01),
-        new THREE.MeshStandardMaterial({ color: appearance.pocketSquare, roughness: 0.45 })
+      // Warm key light, cool fill, rim light & ambient balance for natural skin rendering
+      const hemi = new THREE.HemisphereLight(
+        profile.seasideWindow ? 0xebfff9 : 0xf4f6fc,
+        0x262120,
+        1.05
       );
-      ps.position.set(-0.135, 0.535, 0.168);
-      ps.rotation.z = 0.08;
-      torsoGroup.add(ps);
-    }
+      scene.add(hemi);
 
-    // Anatomical Neck
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.06, 0.13, 24), skinMat);
-    neck.position.set(0, 0.7, 0.01);
-    torsoGroup.add(neck);
+      const keyLight = new THREE.DirectionalLight(0xfff2e2, 2.05);
+      keyLight.position.set(1.2, 2.1, 1.75);
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(512, 512);
+      keyLight.shadow.bias = -0.0005;
+      scene.add(keyLight);
 
-    // Articulated Arms & Hands
-    function buildArm(side) {
-      const shoulderPivot = new THREE.Group();
-      shoulderPivot.position.set(side * (shoulderWidth + 0.02), 0.59, 0.0);
-      torsoGroup.add(shoulderPivot);
+      const coolFill = new THREE.DirectionalLight(0xa3c9ff, 0.95);
+      coolFill.position.set(-1.5, 1.65, 1.25);
+      scene.add(coolFill);
 
-      const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.042, 0.28, 18), suitMat);
-      upperArm.position.y = -0.14;
-      upperArm.castShadow = true;
-      shoulderPivot.add(upperArm);
-
-      const elbowPivot = new THREE.Group();
-      elbowPivot.position.set(0, -0.28, 0);
-      shoulderPivot.add(elbowPivot);
-
-      const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.041, 0.034, 0.25, 18), suitMat);
-      forearm.position.y = -0.12;
-      elbowPivot.add(forearm);
-
-      // Subtle white dress cuff peeking below jacket sleeve
-      const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.034, 0.022, 16), shirtMat);
-      cuff.position.y = -0.238;
-      elbowPivot.add(cuff);
-
-      const handGroup = new THREE.Group();
-      handGroup.position.set(0, -0.255, 0);
-      elbowPivot.add(handGroup);
-
-      const palm = new THREE.Mesh(new THREE.SphereGeometry(0.033, 14, 12), skinMat);
-      palm.scale.set(0.85, 1.15, 0.55);
-      handGroup.add(palm);
-
-      return { shoulderPivot, elbowPivot, handGroup };
-    }
-
-    const leftArm = buildArm(-1);
-    const rightArm = buildArm(1);
-
-    // ------------------------------------------------------------------
-    // 4. SCULPTED HEAD, EYES, EYEBROWS, JAW & EXPRESSIVE FACE RIG
-    // ------------------------------------------------------------------
-    const headGroup = new THREE.Group();
-    headGroup.position.set(0, 0.77, 0.015);
-    torsoGroup.add(headGroup);
-
-    const cranium = new THREE.Mesh(buildSculptedHeadGeometry(), skinMat);
-    cranium.position.y = 0.135;
-    cranium.castShadow = true;
-    headGroup.add(cranium);
-
-    // Sculpted nose bridge + tip
-    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.018, 0.056, 14), skinMat);
-    nose.position.set(0, 0.124, 0.132);
-    nose.rotation.x = 0.22;
-    headGroup.add(nose);
-
-    // Ears
-    for (const side of [-1, 1]) {
-      const ear = new THREE.Mesh(new THREE.SphereGeometry(0.023, 14, 12), skinMat);
-      ear.scale.set(0.42, 1.12, 0.68);
-      ear.position.set(side * 0.122, 0.125, -0.006);
-      headGroup.add(ear);
-    }
-
-    // Layered Hairstyles positioned cleanly above eyebrow ridge
-    if (appearance.gender === "female") {
-      const hairCap = new THREE.Mesh(
-        new THREE.SphereGeometry(0.141, 28, 22, 0, Math.PI * 2, 0, Math.PI * 0.43),
-        hairMat
+      const rimLight = new THREE.DirectionalLight(
+        profile.seasideWindow ? 0x82f7d8 : 0xd0c6ff,
+        0.9
       );
-      hairCap.scale.set(0.96, 1.08, 1.04);
-      hairCap.position.set(0, 0.148, -0.018);
-      hairCap.rotation.x = -0.24;
-      headGroup.add(hairCap);
+      rimLight.position.set(-0.5, 2.0, -1.2);
+      scene.add(rimLight);
 
-      const hairWave = new THREE.Mesh(new THREE.SphereGeometry(0.088, 18, 14), hairMat);
-      hairWave.scale.set(1.25, 0.55, 0.85);
-      hairWave.position.set(0, 0.258, -0.02);
-      headGroup.add(hairWave);
+      const loader = new GLTFLoader();
+      const morphMeshes = [];
+      const bones = {
+        head: null,
+        neck: null,
+        spine: null,
+        jaw: null,
+        leftEye: null,
+        rightEye: null,
+        rightUpperArm: null,
+        rightForeArm: null,
+        rightHand: null,
+        leftUpperArm: null,
+        leftForeArm: null,
+      };
+      const restQuats = new Map();
 
-      if (profileId === "female-hr") {
-        for (const side of [-1, 1]) {
-          const drape = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.03, 0.24, 14), hairMat);
-          drape.position.set(side * 0.118, 0.055, -0.048);
-          drape.rotation.z = side * -0.14;
-          headGroup.add(drape);
+      const applyRelaxedCorporatePose = () => {
+        // Rocketbox Bip01 axes: +X points down limb, turning around local Z brings arm downward toward torso!
+        if (bones.leftUpperArm && restQuats.has(bones.leftUpperArm)) {
+          const q = restQuats.get(bones.leftUpperArm).clone();
+          q.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0.18, 0.42, -0.34)));
+          bones.leftUpperArm.quaternion.copy(q);
+          restQuats.set(bones.leftUpperArm, q.clone());
         }
-      } else {
-        const bun = new THREE.Mesh(new THREE.SphereGeometry(0.068, 18, 16), hairMat);
-        bun.position.set(0, 0.18, -0.142);
-        headGroup.add(bun);
-      }
-    } else {
-      // Neat Executive Indian Corporate Haircut with Crown Volume & Tapered Temples
-      const hairTop = new THREE.Mesh(
-        new THREE.SphereGeometry(0.137, 28, 22, 0, Math.PI * 2, 0, Math.PI * 0.40),
-        hairMat
+        if (bones.rightUpperArm && restQuats.has(bones.rightUpperArm)) {
+          const q = restQuats.get(bones.rightUpperArm).clone();
+          q.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.18, -0.42, -0.34)));
+          bones.rightUpperArm.quaternion.copy(q);
+          restQuats.set(bones.rightUpperArm, q.clone());
+        }
+        if (bones.leftForeArm && restQuats.has(bones.leftForeArm)) {
+          const q = restQuats.get(bones.leftForeArm).clone();
+          q.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, -0.58)));
+          bones.leftForeArm.quaternion.copy(q);
+          restQuats.set(bones.leftForeArm, q.clone());
+        }
+        if (bones.rightForeArm && restQuats.has(bones.rightForeArm)) {
+          const q = restQuats.get(bones.rightForeArm).clone();
+          q.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, -0.68)));
+          bones.rightForeArm.quaternion.copy(q);
+          restQuats.set(bones.rightForeArm, q.clone());
+        }
+      };
+
+      let savedFocusY = 1.4;
+      const updateCameraFraming = (w, h) => {
+        const aspect = w / Math.max(h, 1);
+        const z = aspect < 1.1
+          ? THREE.MathUtils.clamp((1.62 / Math.max(aspect, 0.52)) * 0.92, 1.65, 2.75)
+          : 1.62;
+        camera.aspect = aspect;
+        camera.position.set(0, savedFocusY + 0.04, z);
+        camera.lookAt(0, savedFocusY, 0);
+        camera.updateProjectionMatrix();
+      };
+
+      loader.load(
+        profile.modelUrl,
+        (gltf) => {
+          if (disposed) {
+            disposeObject3D(gltf.scene);
+            return;
+          }
+
+          avatarRoot = gltf.scene;
+          avatarRoot.traverse((obj) => {
+            if (obj.isMesh) {
+              obj.castShadow = true;
+              obj.receiveShadow = true;
+              obj.frustumCulled = false;
+              if (obj.morphTargetDictionary && obj.morphTargetInfluences) {
+                morphMeshes.push(obj);
+              }
+            }
+          });
+
+          // Normalize standing character height cleanly and rest torso at wooden desk level
+          avatarRoot.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(avatarRoot);
+          const size = new THREE.Vector3();
+          box.getSize(size);
+          if (size.y > 0.05) {
+            const scale = 1.7 / size.y;
+            avatarRoot.scale.setScalar(scale);
+          }
+          avatarRoot.updateMatrixWorld(true);
+          const scaledBox = new THREE.Box3().setFromObject(avatarRoot);
+          const center = new THREE.Vector3();
+          scaledBox.getCenter(center);
+          avatarRoot.position.x -= center.x;
+          avatarRoot.position.y -= scaledBox.min.y;
+          avatarRoot.position.z -= center.z;
+          avatarRoot.updateMatrixWorld(true);
+
+          bones.head = findBone(avatarRoot, [/bip01 head$/, /\bhead\b/]);
+          bones.neck = findBone(avatarRoot, [/bip01 neck$/, /\bneck\b/]);
+          bones.spine = findBone(avatarRoot, [/bip01 spine2$/, /spine2/, /spine1/, /\bspine\b/]);
+          bones.jaw = findBone(avatarRoot, [/bip01 mjaw$/, /\bjaw\b/]);
+          bones.leftEye = findBone(avatarRoot, [/bip01 leye$/, /lefteye/]);
+          bones.rightEye = findBone(avatarRoot, [/bip01 reye$/, /righteye/]);
+          bones.rightUpperArm = findBone(avatarRoot, [/bip01 r upperarm/, /rightarm/, /r_upperarm/]);
+          bones.rightForeArm = findBone(avatarRoot, [/bip01 r forearm/, /rightforearm/, /r_forearm/]);
+          bones.rightHand = findBone(avatarRoot, [/bip01 r hand/, /righthand/, /r_hand/]);
+          bones.leftUpperArm = findBone(avatarRoot, [/bip01 l upperarm/, /leftarm/, /l_upperarm/]);
+          bones.leftForeArm = findBone(avatarRoot, [/bip01 l forearm/, /leftforearm/, /l_forearm/]);
+
+          Object.values(bones).forEach((b) => {
+            if (b) restQuats.set(b, b.quaternion.clone());
+          });
+
+          applyRelaxedCorporatePose();
+          avatarRoot.updateMatrixWorld(true);
+
+          // Precision head-and-shoulders + upper suit framing matching corporate video conferencing
+          const headPos = new THREE.Vector3();
+          const spinePos = new THREE.Vector3();
+          if (bones.head) {
+            bones.head.getWorldPosition(headPos);
+          } else {
+            headPos.set(0, 1.54, 0);
+          }
+          if (bones.spine) {
+            bones.spine.getWorldPosition(spinePos);
+          } else {
+            spinePos.set(0, headPos.y - 0.25, 0);
+          }
+
+          const focusY = headPos.y - 0.145;
+          savedFocusY = focusY;
+          updateCameraFraming(
+            Math.max(host.clientWidth || 640, 220),
+            Math.max(host.clientHeight || 400, 220)
+          );
+          desk.position.y = spinePos.y - 0.24;
+          backdrop.position.y = focusY;
+
+          scene.add(avatarRoot);
+          setLoadState("ready");
+        },
+        undefined,
+        (err) => {
+          if (disposed) return;
+          setLoadState("missing");
+          setLoadError(
+            err?.message ||
+              `Missing ${profile.modelUrl}. Add converted Rocketbox GLB avatars inside frontend/public/models/.`
+          );
+        }
       );
-      hairTop.scale.set(0.95, 1.08, 1.02);
-      hairTop.position.set(0, 0.158, -0.018);
-      hairTop.rotation.x = -0.24;
-      headGroup.add(hairTop);
 
-      const crownSweep = new THREE.Mesh(new THREE.SphereGeometry(0.072, 18, 14), hairMat);
-      crownSweep.scale.set(1.28, 0.48, 0.92);
-      crownSweep.position.set(0.012, 0.264, 0.012);
-      crownSweep.rotation.z = -0.08;
-      headGroup.add(crownSweep);
+      const handleResize = () => {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => {
+          if (!host || !renderer || disposed) return;
+          const w = Math.max(host.clientWidth || 640, 220);
+          const h = Math.max(host.clientHeight || 400, 220);
+          updateCameraFraming(w, h);
+          renderer.setSize(w, h);
+        });
+      };
 
-      for (const side of [-1, 1]) {
-        const templeFade = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.085, 0.075), hairMat);
-        templeFade.position.set(side * 0.116, 0.165, -0.028);
-        templeFade.rotation.z = side * -0.08;
-        headGroup.add(templeFade);
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(handleResize);
+        resizeObserver.observe(host);
       }
 
-      const hairBack = new THREE.Mesh(new THREE.CylinderGeometry(0.122, 0.098, 0.12, 22), hairMat);
-      hairBack.scale.set(0.92, 1, 0.84);
-      hairBack.position.set(0, 0.11, -0.052);
-      headGroup.add(hairBack);
-    }
+      let lastTime = performance.now();
+      let blinkTimer = 0;
+      let nextBlinkAt = 2.6;
+      let glanceTimer = 0;
+      let glanceTargetX = 0;
+      let glanceTargetY = 0;
 
-    // Optional stylish titanium glasses for male-tech
-    if (appearance.glasses) {
-      const frameMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, metalness: 0.85, roughness: 0.22 });
-      for (const side of [-1, 1]) {
-        const rim = new THREE.Mesh(new THREE.TorusGeometry(0.029, 0.0028, 10, 28), frameMat);
-        rim.position.set(side * 0.048, 0.15, 0.126);
-        headGroup.add(rim);
-      }
-      const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.003, 0.003), frameMat);
-      bridge.position.set(0, 0.152, 0.126);
-      headGroup.add(bridge);
-    }
+      const curEmotion = {
+        smile: 0.2,
+        frown: 0,
+        browInner: 0.12,
+        browDown: 0,
+        squint: 0.05,
+        tilt: 0.02,
+        nodBias: 0,
+      };
+      const curLip = { open: 0, wide: 0, round: 0 };
+      let farewellBlend = 0;
+      const tmpEuler = new THREE.Euler();
+      const tmpQuat = new THREE.Quaternion();
 
-    // Eyes (Sclera + Iris + Pupil + Specular Shine + Eyelid)
-    const scleraMat = new THREE.MeshStandardMaterial({ color: 0xf7f9fc, roughness: 0.24 });
-    const irisMat = new THREE.MeshStandardMaterial({ color: appearance.iris, roughness: 0.2 });
-    const pupilMat = new THREE.MeshBasicMaterial({ color: 0x090b10 });
+      const applyLocalOffset = (bone, ex, ey, ez) => {
+        if (!bone || !restQuats.has(bone)) return;
+        tmpEuler.set(ex, ey, ez, "XYZ");
+        tmpQuat.setFromEuler(tmpEuler);
+        bone.quaternion.copy(restQuats.get(bone)).multiply(tmpQuat);
+      };
 
-    function buildEye(side) {
-      const eyeSocket = new THREE.Group();
-      eyeSocket.position.set(side * 0.045, 0.151, 0.113);
-      headGroup.add(eyeSocket);
+      const animate = (now) => {
+        if (disposed) return;
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+        lastTime = now;
+        const t = now * 0.001;
 
-      const eyeball = new THREE.Group();
-      eyeSocket.add(eyeball);
+        const {
+          interviewState: st,
+          emotion: emKey,
+          lipSync: ls,
+          studentAmplitude: amp,
+        } = stateRef.current;
 
-      const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.017, 18, 16), scleraMat);
-      eyeball.add(sclera);
+        const emTarget = EMOTION_MAP[emKey] || EMOTION_MAP.friendly;
+        const smooth = 1 - Math.exp(-dt * 5.2);
+        Object.keys(curEmotion).forEach((k) => {
+          curEmotion[k] += (emTarget[k] - curEmotion[k]) * smooth;
+        });
 
-      const iris = new THREE.Mesh(new THREE.CircleGeometry(0.009, 18), irisMat);
-      iris.position.z = 0.0158;
-      eyeball.add(iris);
+        const isSpeaking = st === "speaking" || st === "responding";
+        const isListening = st === "listening";
+        const isThinking = st === "thinking" || st === "processing";
+        const isFarewell = emKey === "farewell";
 
-      const pupil = new THREE.Mesh(new THREE.CircleGeometry(0.0046, 14), pupilMat);
-      pupil.position.z = 0.0164;
-      eyeball.add(pupil);
+        farewellBlend += ((isFarewell ? 1 : 0) - farewellBlend) * (1 - Math.exp(-dt * 5));
 
-      const glint = new THREE.Mesh(
-        new THREE.CircleGeometry(0.002, 10),
-        new THREE.MeshBasicMaterial({ color: 0xffffff })
-      );
-      glint.position.set(0.003, 0.0035, 0.0168);
-      eyeball.add(glint);
+        const lipAlpha = 1 - Math.exp(-dt * 16);
+        const rawOpen = isSpeaking
+          ? Math.max(ls?.open || 0, 0.12 + Math.abs(Math.sin(t * 9.0)) * 0.28)
+          : 0;
+        const openGoal = THREE.MathUtils.clamp(rawOpen * 0.45, 0, 0.44);
+        const wideGoal = isSpeaking ? THREE.MathUtils.clamp((ls?.wide || 0.12) * 0.45, 0, 0.42) : 0;
+        const roundGoal = isSpeaking ? THREE.MathUtils.clamp((ls?.round || 0.1) * 0.45, 0, 0.42) : 0;
 
-      const upperLid = new THREE.Mesh(
-        new THREE.SphereGeometry(0.019, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.52),
-        skinMat
-      );
-      upperLid.rotation.x = -Math.PI * 0.36;
-      eyeSocket.add(upperLid);
+        curLip.open += (openGoal - curLip.open) * lipAlpha;
+        curLip.wide += (wideGoal - curLip.wide) * lipAlpha;
+        curLip.round += (roundGoal - curLip.round) * lipAlpha;
 
-      return { eyeball, upperLid };
-    }
+        blinkTimer += dt;
+        if (blinkTimer >= nextBlinkAt + 0.15) {
+          blinkTimer = 0;
+          nextBlinkAt = 2.6 + Math.random() * 2.8;
+        }
+        const blinkWeight =
+          blinkTimer >= nextBlinkAt
+            ? Math.sin(((blinkTimer - nextBlinkAt) / 0.15) * Math.PI)
+            : 0;
 
-    const leftEye = buildEye(-1);
-    const rightEye = buildEye(1);
+        glanceTimer += dt;
+        if (glanceTimer > 2.3) {
+          glanceTimer = 0;
+          if (isThinking) {
+            glanceTargetX = (Math.random() > 0.5 ? 1 : -1) * 0.32;
+            glanceTargetY = 0.28;
+          } else {
+            glanceTargetX = (Math.random() - 0.5) * 0.08;
+            glanceTargetY = (Math.random() - 0.5) * 0.05;
+          }
+        }
 
-    // Expressive Eyebrows cleanly above orbital ridge
-    const browMat = new THREE.MeshStandardMaterial({ color: appearance.hair, roughness: 0.65 });
-    const leftBrow = new THREE.Mesh(new THREE.BoxGeometry(0.039, 0.008, 0.013), browMat);
-    leftBrow.position.set(-0.046, 0.184, 0.125);
-    const rightBrow = new THREE.Mesh(new THREE.BoxGeometry(0.039, 0.008, 0.013), browMat);
-    rightBrow.position.set(0.046, 0.184, 0.125);
-    headGroup.add(leftBrow, rightBrow);
+        if (avatarRoot) {
+          if (morphMeshes.length > 0) {
+            // Rocketbox AU_* + AK_* + SR_* + AA_VI_* facial shape keys
+            applyMorphWeight(
+              morphMeshes,
+              [/ak_09_eyeblinkleft/, /ak_10_eyeblinkright/, /au_45_blink/, /sr_05_eye_left_blink/, /sr_12_eye_right_blink/, /blink/],
+              blinkWeight
+            );
+            applyMorphWeight(
+              morphMeshes,
+              [/hb_07_mouthsmile/, /sr_34_mouth_smile/, /sr_35_mouth_smile/, /smile/],
+              curEmotion.smile
+            );
+            applyMorphWeight(
+              morphMeshes,
+              [/ak_07_cheeksquint/, /ak_08_cheeksquint/],
+              curEmotion.smile * 0.45
+            );
+            applyMorphWeight(
+              morphMeshes,
+              [/sr_32_mouth_sad/, /sr_33_mouth_sad/, /frown/],
+              curEmotion.frown
+            );
+            applyMorphWeight(
+              morphMeshes,
+              [/ak_03_browinnerup/, /ak_04_browouterup/, /ak_05_browouterup/, /au_01_innerbrowraiser/, /au_02_outerbrowraiser/],
+              curEmotion.browInner
+            );
+            applyMorphWeight(
+              morphMeshes,
+              [/ak_01_browdown/, /ak_02_browdown/, /sr_04_eye_frown/, /au_04_browlowerer/],
+              curEmotion.browDown
+            );
+            applyMorphWeight(
+              morphMeshes,
+              [/ak_19_eyesquint/, /ak_20_eyesquint/, /au_44_squint/, /sr_09_eye_left_squeeze/, /sr_16_eye_right_squeeze/],
+              curEmotion.squint
+            );
+            applyBestSingleMorph(
+              morphMeshes,
+              [/ak_25_jawopen/, /au_26_jawdrop/, /sr_21_jaw_open/],
+              curLip.open
+            );
+            applyBestSingleMorph(
+              morphMeshes,
+              [/au_25_lipspart/],
+              curLip.open * 0.65
+            );
+            applyBestSingleMorph(
+              morphMeshes,
+              [/aa_vi_11_e/, /aa_vi_12_i/, /au_27_mouthstretch/],
+              curLip.wide
+            );
+            applyBestSingleMorph(
+              morphMeshes,
+              [/aa_vi_13_o/, /aa_vi_14_u/, /sr_31_mouth_pout/, /sr_29_mouth_lower_overturn/],
+              curLip.round
+            );
+            if (isThinking) {
+              applyMorphWeight(morphMeshes, [/au_63_eyesup/, /ak_17_eyelookup/, /ak_18_eyelookup/], Math.max(0, glanceTargetY));
+              applyMorphWeight(morphMeshes, [/au_62_eyesturnright/, /au_61_eyesturnleft/], Math.abs(glanceTargetX));
+            } else {
+              applyMorphWeight(morphMeshes, [/au_63_eyesup/, /ak_17_eyelookup/, /ak_18_eyelookup/, /au_62_eyesturnright/, /au_61_eyesturnleft/], 0);
+            }
+          }
 
-    // Articulated Mouth + Lip Corners + Lower Jaw
-    const lipMat = new THREE.MeshStandardMaterial({ color: appearance.lips, roughness: 0.45 });
-    const cavityMat = new THREE.MeshBasicMaterial({ color: 0x3b1318 });
-    const teethMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f9, roughness: 0.3 });
+          // Natural breathing chest sway
+          const breathZ = (isListening ? 0.025 : isThinking ? -0.02 : 0) + Math.sin(t * 1.4) * 0.014;
+          applyLocalOffset(bones.spine, Math.sin(t * 0.4) * 0.01, 0, breathZ);
 
-    const mouthGroup = new THREE.Group();
-    mouthGroup.position.set(0, 0.074, 0.121);
-    headGroup.add(mouthGroup);
+          // Rocketbox Bip01 Head: local X = yaw turn, local Y = ear-tilt, local Z = nod pitch
+          const listenNod =
+            isListening && amp > 0.03 ? Math.sin(t * 5.0) * 0.06 : isListening ? Math.sin(t * 1.6) * 0.025 : 0;
+          const speakNod = isSpeaking ? Math.sin(t * 2.5) * 0.03 : 0;
+          const disagreeShake = emKey === "disapproving" ? Math.sin(t * 4.4) * 0.055 : 0;
+          const thinkYaw = isThinking ? 0.13 : 0;
 
-    const cavity = new THREE.Mesh(new THREE.PlaneGeometry(0.044, 0.022), cavityMat);
-    cavity.position.z = -0.001;
-    mouthGroup.add(cavity);
+          applyLocalOffset(
+            bones.head,
+            thinkYaw + disagreeShake + glanceTargetX * 0.22,
+            curEmotion.tilt,
+            curEmotion.nodBias + listenNod + speakNod + Math.sin(t * 0.8) * 0.015
+          );
 
-    const upperTeeth = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.007, 0.005), teethMat);
-    upperTeeth.position.set(0, 0.006, 0.001);
-    mouthGroup.add(upperTeeth);
+          // Subtle speaking arm gestures + full raised-hand wave in farewell
+          const speakArm = isSpeaking ? Math.sin(t * 2.4) * 0.07 : 0;
+          const speakForearm = isSpeaking ? Math.sin(t * 3.1) * 0.1 : 0;
+          const waveUpperZ = farewellBlend * 1.05;
+          const waveForeZ = farewellBlend * (0.65 + Math.sin(t * 7.2) * 0.28);
 
-    const upperLip = new THREE.Mesh(new THREE.TorusGeometry(0.024, 0.0045, 8, 18, Math.PI), lipMat);
-    upperLip.scale.set(1.05, 0.45, 0.8);
-    upperLip.position.set(0, 0.005, 0.005);
-    mouthGroup.add(upperLip);
+          applyLocalOffset(bones.rightUpperArm, farewellBlend * 0.35, -farewellBlend * 0.25, speakArm + waveUpperZ);
+          applyLocalOffset(bones.rightForeArm, 0, 0, speakForearm - waveForeZ);
+          applyLocalOffset(bones.leftUpperArm, 0, 0, speakArm * 0.5);
+          applyLocalOffset(bones.leftForeArm, 0, 0, -speakForearm * 0.45);
+        }
 
-    const leftCorner = new THREE.Mesh(new THREE.SphereGeometry(0.0048, 10, 8), lipMat);
-    leftCorner.position.set(-0.024, 0.001, 0.004);
-    const rightCorner = new THREE.Mesh(new THREE.SphereGeometry(0.0048, 10, 8), lipMat);
-    rightCorner.position.set(0.024, 0.001, 0.004);
-    mouthGroup.add(leftCorner, rightCorner);
+        renderer.render(scene, camera);
+        rafId = requestAnimationFrame(animate);
+      };
 
-    const jawPivot = new THREE.Group();
-    jawPivot.position.set(0, 0.002, -0.015);
-    mouthGroup.add(jawPivot);
-
-    const lowerLip = new THREE.Mesh(new THREE.TorusGeometry(0.023, 0.0048, 8, 18, Math.PI), lipMat);
-    lowerLip.rotation.z = Math.PI;
-    lowerLip.scale.set(1.02, 0.45, 0.8);
-    lowerLip.position.set(0, -0.004, 0.02);
-    jawPivot.add(lowerLip);
-
-    // Tapered chin integrated cleanly into jaw
-    const chinMesh = new THREE.Mesh(new THREE.SphereGeometry(0.042, 18, 14), skinMat);
-    chinMesh.scale.set(0.92, 0.65, 0.84);
-    chinMesh.position.set(0, -0.032, -0.015);
-    jawPivot.add(chinMesh);
-
-    // ------------------------------------------------------------------
-    // 5. ANIMATION STATE MACHINE (NATURAL MOTION, EXPRESSIONS & LIP SYNC)
-    // ------------------------------------------------------------------
-    let rafId = null;
-    const clock = new THREE.Clock();
-    let nextBlinkAt = 2.4;
-    let blinkProgress = 0;
-    let isBlinking = false;
-
-    let headYaw = 0;
-    let headPitch = 0;
-    let headRoll = 0;
-    let curMouthOpen = 0;
-    let curMouthWide = 0;
-    let curSmileCurve = 0;
-    let curLidRest = -Math.PI * 0.36;
-    let curLeftArmRaise = 0;
-    let curRightArmRaise = 0;
-    let curTorsoLeanZ = 0;
-    let gazeX = 0;
-    let gazeY = 0;
-    let nextGazeShiftAt = 1.5;
-    let lastEmotionSeen = emotionRef.current;
-    let disapprovalShakeTimer = 0;
-    let approvalNodTimer = 0;
-
-    const animate = () => {
       rafId = requestAnimationFrame(animate);
-      const dt = Math.min(0.05, clock.getDelta());
-      const t = clock.getElapsedTime();
-
-      const st = stateRef.current;
-      const em = emotionRef.current;
-      const lip = lipRef.current || { open: 0, wide: 0, round: 0 };
-      const sAmp = studentAmpRef.current || 0;
-
-      if (em !== lastEmotionSeen) {
-        lastEmotionSeen = em;
-        if (em === "disapproving" || em === "concerned" || em === "serious" || em === "corrective") {
-          disapprovalShakeTimer = 1.35;
-        } else if (em === "approving" || em === "encouraging" || em === "greeting") {
-          approvalNodTimer = 1.1;
-        }
-      }
-      if (disapprovalShakeTimer > 0) disapprovalShakeTimer = Math.max(0, disapprovalShakeTimer - dt);
-      if (approvalNodTimer > 0) approvalNodTimer = Math.max(0, approvalNodTimer - dt);
-
-      const isNegativeEmotion =
-        em === "disapproving" || em === "concerned" || em === "serious" || em === "corrective";
-
-      // 1. Breathing & subtle posture shift
-      torsoGroup.position.y = Math.sin(t * 1.35) * 0.0045;
-      torsoGroup.rotation.z = Math.sin(t * 0.55) * 0.01;
-      const targetLeanZ = isNegativeEmotion ? -0.025 : em === "attentive" || st === "listening" ? 0.02 : 0;
-      curTorsoLeanZ = lerp(curTorsoLeanZ, targetLeanZ, 0.07);
-      torsoGroup.position.z = curTorsoLeanZ;
-
-      // 2. Natural blinking & eyelid aperture
-      const desiredLidRest = isNegativeEmotion
-        ? -Math.PI * 0.25
-        : em === "skeptical"
-        ? -Math.PI * 0.27
-        : em === "greeting" || em === "approving"
-        ? -Math.PI * 0.4
-        : -Math.PI * 0.36;
-      curLidRest = lerp(curLidRest, desiredLidRest, 0.12);
-
-      if (!isBlinking && t >= nextBlinkAt) {
-        isBlinking = true;
-        blinkProgress = 0;
-        nextBlinkAt = t + 2.3 + Math.random() * 3.1;
-      }
-      let lidAngle = curLidRest;
-      if (isBlinking) {
-        blinkProgress += dt * 7.5;
-        const blinkCurve = blinkProgress < 1 ? Math.sin(blinkProgress * Math.PI) : 0;
-        lidAngle = lerp(curLidRest, Math.PI * 0.04, blinkCurve);
-        if (blinkProgress >= 1) isBlinking = false;
-      }
-      leftEye.upperLid.rotation.x = lidAngle;
-      rightEye.upperLid.rotation.x =
-        em === "skeptical" && !isBlinking ? lidAngle + 0.08 : lidAngle;
-
-      // 3. Direct Eye Contact & Subtle Natural Micro-Saccades
-      if (t >= nextGazeShiftAt) {
-        nextGazeShiftAt = t + 1.5 + Math.random() * 2.2;
-        if (st === "thinking" || st === "processing") {
-          gazeX = (Math.random() > 0.5 ? 1 : -1) * 0.11;
-          gazeY = 0.06;
-        } else {
-          gazeX = (Math.random() - 0.5) * 0.035;
-          gazeY = (Math.random() - 0.5) * 0.025;
-        }
-      }
-      leftEye.eyeball.rotation.y = lerp(leftEye.eyeball.rotation.y, gazeX, 0.12);
-      leftEye.eyeball.rotation.x = lerp(leftEye.eyeball.rotation.x, -gazeY, 0.12);
-      rightEye.eyeball.rotation.y = leftEye.eyeball.rotation.y;
-      rightEye.eyeball.rotation.x = leftEye.eyeball.rotation.x;
-
-      // 4. Head Movement, Listening Nods, Inquisitive Tilts & Corrective Head-Shake
-      let targetYaw = Math.sin(t * 0.65) * 0.025;
-      let targetPitch = 0.015;
-      let targetRoll = 0;
-
-      if (st === "speaking" || st === "responding") {
-        targetYaw = Math.sin(t * 1.35) * 0.05;
-        targetPitch = 0.015 + Math.sin(t * 2.4) * 0.028;
-        targetRoll = Math.sin(t * 0.85) * 0.028;
-      } else if (st === "listening") {
-        const nodWave = isNegativeEmotion ? 0 : Math.sin(t * 3.5) * (0.024 + sAmp * 0.05);
-        targetPitch = (isNegativeEmotion ? -0.01 : 0.038) + Math.max(-0.02, nodWave);
-        targetRoll = isNegativeEmotion ? -0.04 : 0.03;
-      } else if (st === "thinking" || st === "processing") {
-        targetYaw = -0.08;
-        targetPitch = -0.035;
-        targetRoll = 0.055;
-      } else if (st === "interrupted") {
-        targetYaw = 0;
-        targetPitch = -0.02;
-        targetRoll = -0.035;
-      }
-
-      if (em === "inquisitive" || em === "skeptical") targetRoll += 0.075;
-      if (disapprovalShakeTimer > 0) {
-        const decay = disapprovalShakeTimer / 1.35;
-        targetYaw += Math.sin(t * 11.5) * 0.13 * decay;
-        targetPitch -= 0.03 * decay;
-      } else if (isNegativeEmotion) {
-        targetPitch -= 0.028;
-        targetRoll -= 0.042;
-      }
-      if (approvalNodTimer > 0 || em === "approving" || em === "farewell") {
-        targetPitch += Math.sin(t * 4.2) * 0.042;
-      }
-
-      headYaw = lerp(headYaw, targetYaw, 0.11);
-      headPitch = lerp(headPitch, targetPitch, 0.09);
-      headRoll = lerp(headRoll, targetRoll, 0.09);
-
-      headGroup.rotation.set(headPitch, headYaw, headRoll);
-
-      // 5. Eyebrow & Mouth Expressions
-      let leftBrowY = 0.184;
-      let rightBrowY = 0.184;
-      let leftBrowZ = 0;
-      let rightBrowZ = 0;
-      let smileLift = 0.0;
-      let smileCurve = 0.0;
-
-      if (em === "greeting" || em === "friendly" || em === "encouraging" || em === "farewell") {
-        leftBrowY = 0.191;
-        rightBrowY = 0.191;
-        leftBrowZ = 0.07;
-        rightBrowZ = -0.07;
-        smileLift = 0.25;
-        smileCurve = 1.0;
-      } else if (em === "approving") {
-        leftBrowY = 0.192;
-        rightBrowY = 0.192;
-        leftBrowZ = 0.08;
-        rightBrowZ = -0.08;
-        smileLift = 0.3;
-        smileCurve = 1.1;
-      } else if (em === "thoughtful") {
-        leftBrowY = 0.18;
-        rightBrowY = 0.18;
-        leftBrowZ = -0.15;
-        rightBrowZ = 0.15;
-        smileLift = -0.06;
-        smileCurve = -0.35;
-      } else if (em === "inquisitive") {
-        leftBrowY = 0.182;
-        rightBrowY = 0.193;
-        leftBrowZ = -0.05;
-        rightBrowZ = -0.08;
-        smileLift = 0.08;
-        smileCurve = 0.2;
-      } else if (em === "skeptical") {
-        leftBrowY = 0.178;
-        rightBrowY = 0.194;
-        leftBrowZ = -0.18;
-        rightBrowZ = -0.1;
-        smileLift = -0.12;
-        smileCurve = -0.45;
-      } else if (em === "concerned" || em === "corrective") {
-        leftBrowY = 0.179;
-        rightBrowY = 0.179;
-        leftBrowZ = 0.22;
-        rightBrowZ = -0.22;
-        smileLift = -0.14;
-        smileCurve = -0.9;
-      } else if (em === "serious" || em === "disapproving") {
-        leftBrowY = 0.175;
-        rightBrowY = 0.175;
-        leftBrowZ = -0.28;
-        rightBrowZ = 0.28;
-        smileLift = -0.18;
-        smileCurve = -1.15;
-      }
-
-      leftBrow.position.y = lerp(leftBrow.position.y, leftBrowY, 0.14);
-      rightBrow.position.y = lerp(rightBrow.position.y, rightBrowY, 0.14);
-      leftBrow.rotation.z = lerp(leftBrow.rotation.z, leftBrowZ, 0.14);
-      rightBrow.rotation.z = lerp(rightBrow.rotation.z, rightBrowZ, 0.14);
-
-      // 6. Real-Time Lip Synchronization + Emotional Smile/Frown Curve
-      const isTalking = st === "speaking" || st === "responding";
-      const targetOpen = isTalking ? Math.min(1, lip.open) : 0;
-      const targetWide = isTalking ? lip.wide * 0.8 + (isNegativeEmotion ? -0.1 : 0.05) : smileLift;
-
-      curMouthOpen = lerp(curMouthOpen, targetOpen, 0.35);
-      curMouthWide = lerp(curMouthWide, targetWide, 0.2);
-      curSmileCurve = lerp(curSmileCurve, smileCurve, 0.14);
-
-      jawPivot.rotation.x = curMouthOpen * 0.26;
-      jawPivot.position.y = 0.002 - curMouthOpen * 0.012;
-      cavity.scale.y = Math.max(0.08, curMouthOpen * 1.15);
-      mouthGroup.scale.x = 1 + curMouthWide * 0.16 - (isTalking ? lip.round * 0.16 : 0);
-
-      const cornerShiftY = curSmileCurve * 0.0042 * (1 - curMouthOpen * 0.5);
-      leftCorner.position.y = cornerShiftY;
-      rightCorner.position.y = cornerShiftY + (em === "skeptical" ? 0.0025 : 0);
-      upperLip.position.y = 0.005 - curSmileCurve * 0.0012;
-      lowerLip.position.y = -0.004 - curSmileCurve * 0.0016;
-      upperTeeth.visible = curMouthOpen > 0.12 || curSmileCurve > 0.55;
-
-      // 7. Natural Conversational Arm & Hand Gestures
-      let targetLeftRaise = 0.05;
-      let targetRightRaise = 0.05;
-      let leftForearmBend = -1.15;
-      let rightForearmBend = -1.15;
-
-      if (em === "farewell") {
-        targetRightRaise = 0.68 + Math.sin(t * 7.5) * 0.14;
-        rightForearmBend = -1.65;
-      } else if (isTalking && isNegativeEmotion) {
-        targetLeftRaise = 0.26 + Math.sin(t * 1.9) * 0.06;
-        targetRightRaise = 0.36 + Math.cos(t * 2.2) * 0.08;
-        leftForearmBend = -1.42;
-        rightForearmBend = -1.55 + Math.cos(t * 2.4) * 0.12;
-      } else if (isTalking) {
-        targetLeftRaise = 0.22 + Math.sin(t * 2.1) * 0.11;
-        targetRightRaise = 0.28 + Math.cos(t * 2.5) * 0.13;
-        leftForearmBend = -1.35 + Math.sin(t * 2.4) * 0.16;
-        rightForearmBend = -1.42 + Math.cos(t * 2.7) * 0.18;
-      } else if (st === "listening") {
-        targetLeftRaise = 0.08;
-        targetRightRaise = isNegativeEmotion ? 0.18 : 0.1;
-        leftForearmBend = -1.18;
-        rightForearmBend = isNegativeEmotion ? -1.36 : -1.2;
-      } else if (st === "thinking") {
-        targetRightRaise = 0.32;
-        rightForearmBend = -1.58;
-      }
-
-      curLeftArmRaise = lerp(curLeftArmRaise, targetLeftRaise, 0.08);
-      curRightArmRaise = lerp(curRightArmRaise, targetRightRaise, 0.08);
-
-      leftArm.shoulderPivot.rotation.x = -curLeftArmRaise;
-      leftArm.shoulderPivot.rotation.z = 0.14 + curLeftArmRaise * 0.12;
-      leftArm.elbowPivot.rotation.x = lerp(leftArm.elbowPivot.rotation.x, leftForearmBend, 0.08);
-      leftArm.elbowPivot.rotation.z = -0.22;
-
-      rightArm.shoulderPivot.rotation.x = -curRightArmRaise;
-      rightArm.shoulderPivot.rotation.z = -0.14 - curRightArmRaise * 0.12;
-      rightArm.elbowPivot.rotation.x = lerp(rightArm.elbowPivot.rotation.x, rightForearmBend, 0.08);
-      rightArm.elbowPivot.rotation.z = em === "farewell" ? -0.25 : 0.22;
-
-      renderer.render(scene, camera);
-    };
-
-    animate();
-
-    const onResize = () => {
-      if (!container) return;
-      const w = container.clientWidth || 720;
-      const h = container.clientHeight || 480;
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-    };
-    window.addEventListener("resize", onResize);
+    } catch (err) {
+      setLoadState("webgl_error");
+      setLoadError(err?.message || "WebGL 3D context failed to initialize.");
+    }
 
     return () => {
-      window.removeEventListener("resize", onResize);
-      if (rafId) cancelAnimationFrame(rafId);
-      renderer.dispose();
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      cancelAnimationFrame(resizeRaf);
+      resizeObserver?.disconnect();
+      if (scene) disposeObject3D(scene);
+      if (renderer) {
+        renderer.dispose();
+        renderer.domElement?.remove();
+      }
+      if (host) host.innerHTML = "";
     };
-  }, [profileId]);
+  }, [profile.id, profile.modelUrl, profile.seasideWindow, reloadTick]);
 
   return (
-    <div
-      ref={containerRef}
-      className={`relative w-full h-full min-h-[380px] overflow-hidden ${className}`}
-    />
+    <div className="relative w-full h-full min-h-[280px] sm:min-h-[380px] bg-[#181A1F] rounded-3xl overflow-hidden">
+      <div ref={containerRef} className="w-full h-full min-h-[280px] sm:min-h-[380px]" />
+
+      {loadState === "loading" && (
+        <div className="absolute inset-0 bg-[#090B0E]/80 backdrop-blur-sm flex flex-col items-center justify-center gap-3 text-center px-6">
+          <span className="w-8 h-8 rounded-full border-2 border-[#C8FF32] border-t-transparent animate-spin" />
+          <p className="text-sm font-bold text-white">Your interviewer is joining...</p>
+          <p className="text-xs text-[#B4BCC9]">
+            Loading {profile.name} ({profile.modelUrl})
+          </p>
+        </div>
+      )}
+
+      {(loadState === "missing" || loadState === "webgl_error") && (
+        <div className="absolute inset-0 bg-[#090B0E]/75 backdrop-blur-md flex items-center justify-center p-4 pb-24 sm:p-6 sm:pb-24">
+          <div className="max-w-md w-full rounded-2xl border border-[#9D8CFF]/45 bg-[#11141A]/95 p-4 sm:p-5 space-y-2.5 text-left shadow-2xl">
+            <div className="flex items-center gap-2.5 text-[#FDA4AF]">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="text-sm font-bold text-white">
+                {loadState === "webgl_error"
+                  ? "3D Interviewer Stage Unavailable"
+                  : `Rocketbox GLB Asset Needed (${profile.modelUrl})`}
+              </h3>
+            </div>
+            <p className="text-xs text-[#D5DAE3] leading-relaxed">{loadError}</p>
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <span className="text-[11px] text-[#B4BCC9]">
+                State: <strong className="text-[#C8FF32]">{interviewState}</strong> · Mood:{" "}
+                <strong className="text-[#B9ADFF]">{emotion}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setReloadTick((c) => c + 1)}
+                className="btn-secondary text-xs px-3.5 py-2 min-h-[44px]"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#C8FF32]" /> Retry Load
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

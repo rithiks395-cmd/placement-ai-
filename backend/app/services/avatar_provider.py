@@ -479,9 +479,32 @@ def resolve_avatar_provider() -> BaseAvatarProvider:
     return Fallback3DHumanProvider()
 
 
+INTERVIEWER_PROFILES.append(
+    {
+        "id": "founder",
+        "name": "Rohan Kapoor",
+        "role": "Co-Founder & VP Engineering",
+        "gender": "male",
+        "default_personality": "technical",
+        "description": "Coastal-office engineering founder evaluating product sense, ownership, and system rigor.",
+        "voice_gender": "male",
+        "avatar_theme": "navy-seaside",
+        "accent_color": "#C8FF32",
+    }
+)
+
+_PROFILE_ALIASES = {
+    "hr-1": "male-hr",
+    "hr-2": "female-hr",
+    "tech-1": "male-tech",
+    "tech-2": "female-tech",
+}
+
+
 def get_profile_by_id(profile_id: str) -> dict[str, Any]:
+    normalized = _PROFILE_ALIASES.get(profile_id, profile_id)
     for p in INTERVIEWER_PROFILES:
-        if p["id"] == profile_id:
+        if p["id"] in (profile_id, normalized):
             return p
     return INTERVIEWER_PROFILES[0]
 

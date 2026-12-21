@@ -1,6 +1,7 @@
+import asyncio
 import json
 import re
-from typing import Type, TypeVar
+from typing import Any, Type, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
@@ -39,6 +40,8 @@ class LLMClient:
         self.provider = provider
         self.api_key = api_key
         self.model = (override_model or self.settings.llm_model).strip()
+        if self.provider == "gemini" and self.model in {"gemini-2.5-flash", "gemini-2.5-pro", ""}:
+            self.model = "gemini-flash-latest"
         if self.provider == "openai" and self.model.startswith("gemini"):
             self.model = "gpt-4o-mini"
 
@@ -87,6 +90,42 @@ class LLMClient:
         except ValidationError as exc:
             raise AIProviderError(f"LLM JSON failed schema validation: {exc}") from exc
 
+    async def _post_json_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        provider_label: str,
+    ) -> dict[str, Any]:
+        """Post JSON payload with single retry on transient HTTP/network/timeout errors."""
+        last_exc: Exception | None = None
+        timeout = max(float(self.settings.llm_timeout_seconds or 45), 15.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for attempt in range(2):
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code in {429, 500, 502, 503, 504} and attempt == 0:
+                        await asyncio.sleep(0.9)
+                        continue
+                    if resp.status_code >= 400:
+                        raise AIProviderError(
+                            f"{provider_label} API error ({resp.status_code}): {resp.text[:400]}"
+                        )
+                    return resp.json()
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        await asyncio.sleep(0.9)
+                        continue
+                    raise AIProviderError(
+                        f"{provider_label} request failed ({exc.__class__.__name__}): {exc}"
+                    ) from exc
+                except ValueError as exc:
+                    raise AIProviderError(
+                        f"{provider_label} returned non-JSON response: {exc}"
+                    ) from exc
+        raise AIProviderError(f"{provider_label} request failed: {last_exc}")
+
     async def _call_gemini(
         self, system_prompt: str, user_prompt: str, temperature: float
     ) -> str:
@@ -106,13 +145,7 @@ class LLMClient:
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key,
         }
-        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            raise AIProviderError(
-                f"Gemini API error ({resp.status_code}): {resp.text[:400]}"
-            )
-        data = resp.json()
+        data = await self._post_json_with_retry(url, headers, payload, "Gemini")
         try:
             return data["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -140,13 +173,7 @@ class LLMClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
-        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            raise AIProviderError(
-                f"LLM API error ({resp.status_code}): {resp.text[:400]}"
-            )
-        data = resp.json()
+        data = await self._post_json_with_retry(url, headers, payload, "LLM")
         try:
             return data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:

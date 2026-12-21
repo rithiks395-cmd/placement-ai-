@@ -28,16 +28,22 @@ import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { evaluateAndReplySimulation } from "../utils/simulationEngine";
 import { Link, useNavigate, useParams } from "../utils/router";
+import { INTERVIEWER_PROFILES, resolveInterviewerProfile } from "../utils/interviewerProfiles";
 
 const FAREWELL_TEXT =
   "Thank you for attending the interview. It was nice speaking with you. Your performance report is being prepared. All the best for your placement preparation.";
 
-const PROFILE_CATALOG = {
-  "male-hr": { id: "male-hr", name: "Vikram Menon", role: "Senior HR Director", voice_gender: "male" },
-  "female-hr": { id: "female-hr", name: "Ananya Iyer", role: "Lead Campus Talent Partner", voice_gender: "female" },
-  "male-tech": { id: "male-tech", name: "Arjun Deshmukh", role: "Staff Systems Architect", voice_gender: "male" },
-  "female-tech": { id: "female-tech", name: "Dr. Priya Nair", role: "Principal AI & Engineering Lead", voice_gender: "female" },
-};
+const PROFILE_CATALOG = Object.fromEntries(
+  INTERVIEWER_PROFILES.flatMap((p) => {
+    const entry = {
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      voice_gender: p.voiceGender,
+    };
+    return [[p.id, entry], ...p.legacyIds.map((lid) => [lid, entry])];
+  })
+);
 
 export default function LiveInterviewRoomPage() {
   const { sessionId } = useParams();
@@ -54,7 +60,16 @@ export default function LiveInterviewRoomPage() {
 
   const [session, setSession] = useState(null);
   const [avatarSession, setAvatarSession] = useState(null);
-  const [profileId, setProfileId] = useState(simConfig.interviewer_profile || "male-hr");
+  const [panelIds, setPanelIds] = useState(() =>
+    Array.isArray(simConfig.panel_profiles) && simConfig.panel_profiles.length > 0
+      ? simConfig.panel_profiles
+      : [simConfig.interviewer_profile || "hr-1"]
+  );
+  const [profileId, setProfileId] = useState(
+    (Array.isArray(simConfig.panel_profiles) && simConfig.panel_profiles[0]) ||
+      simConfig.interviewer_profile ||
+      "hr-1"
+  );
   const [personalityId, setPersonalityId] = useState(simConfig.interviewer_personality || "hr");
 
   // Transcript & conversation state
@@ -140,23 +155,43 @@ export default function LiveInterviewRoomPage() {
               const finalSpeech = needsCorrection
                 ? next.question_text
                 : `${next.question_text} ${FAREWELL_TEXT}`.trim();
-              setTranscript((prev) => [
-                ...prev,
-                { id: `ai-bye-${Date.now()}`, speaker: "interviewer", text: finalSpeech },
-              ]);
-              setEvaluations((prev) => [...prev, evalWithEmotion]);
+              const nextSpeakerId = panelIds[(simStep + 1) % panelIds.length] || profileId;
+              setProfileId(nextSpeakerId);
+              const finalTurnMsg = {
+                id: `ai-bye-${Date.now()}`,
+                speaker: "interviewer",
+                speaker_profile_id: nextSpeakerId,
+                text: finalSpeech,
+              };
+              setTranscript((prev) => {
+                const nextT = [...prev, finalTurnMsg];
+                setEvaluations((prevEv) => {
+                  const nextEv = [...prevEv, evalWithEmotion];
+                  buildAndSaveDemoReport(nextEv, nextT, getVisualSummaryRef.current());
+                  return nextEv;
+                });
+                return nextT;
+              });
               isSubmittingRef.current = false;
               return;
             }
 
-            setSimStep((s) => s + 1);
+            const nextSimIdx = simStep + 1;
+            const nextSpeakerId = panelIds[nextSimIdx % panelIds.length] || profileId;
+            setProfileId(nextSpeakerId);
+            setSimStep(nextSimIdx);
             setSimHint(next.question_text);
             setSimSampleInput(next.sample_hint);
             setEmotion(next.interviewer_emotion);
             setInterviewState("responding");
             setTranscript((prev) => [
               ...prev,
-              { id: `ai-${Date.now()}`, speaker: "interviewer", text: next.question_text },
+              {
+                id: `ai-${Date.now()}`,
+                speaker: "interviewer",
+                speaker_profile_id: nextSpeakerId,
+                text: next.question_text,
+              },
             ]);
             setEvaluations((prev) => [...prev, evalWithEmotion]);
             isSubmittingRef.current = false;
@@ -182,11 +217,18 @@ export default function LiveInterviewRoomPage() {
         }
 
         if (res.next_turn) {
+          const spk = res.next_turn.speaker_profile_id || panelIds[0] || profileId;
+          setProfileId(spk);
           setEmotion(res.next_turn.interviewer_emotion || "inquisitive");
           setInterviewState("responding");
           setTranscript((prev) => [
             ...prev,
-            { id: res.next_turn.id, speaker: "interviewer", text: res.next_turn.question_text },
+            {
+              id: res.next_turn.id,
+              speaker: "interviewer",
+              speaker_profile_id: spk,
+              text: res.next_turn.question_text,
+            },
           ]);
           if (avatarSession?.mode === "webrtc_photorealistic" && avatarSession?.stream_id) {
             api
@@ -204,6 +246,14 @@ export default function LiveInterviewRoomPage() {
             ...prev,
             { id: `bye-${Date.now()}`, speaker: "interviewer", text: bye },
           ]);
+          if (res.email_delivery) {
+            try {
+              sessionStorage.setItem(
+                `placement_ai_delivery_${res.session.id}`,
+                JSON.stringify(res.email_delivery)
+              );
+            } catch {}
+          }
           let moved = false;
           const finishReport = () => {
             if (moved) return;
@@ -298,10 +348,20 @@ export default function LiveInterviewRoomPage() {
           roleName = s.role_title;
           company = s.company_name || "";
 
+          const loadedPanel =
+            Array.isArray(s.panel_profiles) && s.panel_profiles.length > 0
+              ? s.panel_profiles
+              : [s.interviewer_profile || pId];
+          setPanelIds(loadedPanel);
           const initialTranscript = [];
           const evals = [];
           (s.turns || []).forEach((t) => {
-            initialTranscript.push({ id: t.id, speaker: "interviewer", text: t.question_text });
+            initialTranscript.push({
+              id: t.id,
+              speaker: "interviewer",
+              speaker_profile_id: t.speaker_profile_id || loadedPanel[0],
+              text: t.question_text,
+            });
             if (t.answer_text) {
               initialTranscript.push({ id: `${t.id}-ans`, speaker: "candidate", text: t.answer_text });
             }
@@ -309,13 +369,17 @@ export default function LiveInterviewRoomPage() {
               evals.push(t);
             }
           });
+          const lastSpeaker = [...initialTranscript].reverse().find((m) => m.speaker === "interviewer")?.speaker_profile_id;
+          if (lastSpeaker) setProfileId(lastSpeaker);
           setTranscript(initialTranscript);
           setEvaluations(evals);
         } catch (err) {
           setError(err.message);
         }
       } else {
-        setTranscript([{ id: "sim-0", speaker: "interviewer", text: simHint }]);
+        setTranscript([
+          { id: "sim-0", speaker: "interviewer", speaker_profile_id: pId, text: simHint },
+        ]);
       }
 
       try {
@@ -387,6 +451,7 @@ export default function LiveInterviewRoomPage() {
 
   const {
     metrics: visualMetrics,
+    calibrateEyeLine,
     resetVisualMetrics,
     getSessionSummary: getVisualSummary,
   } = useBodyLanguageAnalyzer({ videoRef, enabled: cameraOn });
@@ -563,6 +628,26 @@ export default function LiveInterviewRoomPage() {
       })),
     };
     sessionStorage.setItem("placement_ai_demo_report", JSON.stringify(demoPayload));
+    if (user?.email) {
+      api
+        .post("/reports/demo-email", {
+          session: demoPayload.session,
+          report: demoPayload.report,
+          turns: demoPayload.turns,
+          mobile_base_url: window.location.origin,
+        })
+        .then((res) => {
+          if (res?.email_delivery) {
+            try {
+              sessionStorage.setItem(
+                "placement_ai_delivery_demo",
+                JSON.stringify(res.email_delivery)
+              );
+            } catch {}
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const handleEndInterview = async () => {
@@ -599,6 +684,14 @@ export default function LiveInterviewRoomPage() {
       const done = await api.post(`/interviews/${session.id}/complete`, {
         visual_metrics: bodySummary,
       });
+      if (done.email_delivery) {
+        try {
+          sessionStorage.setItem(
+            `placement_ai_delivery_${done.id}`,
+            JSON.stringify(done.email_delivery)
+          );
+        } catch {}
+      }
       setEmotion("farewell");
       setInterviewState("completed");
       let moved = false;
@@ -737,6 +830,7 @@ export default function LiveInterviewRoomPage() {
             <AvatarVideoStage
               avatarSession={avatarSession}
               profileId={profileId}
+              panelProfiles={panelIds}
               profileMeta={profileMeta}
               interviewState={interviewState}
               emotion={emotion}
@@ -745,7 +839,7 @@ export default function LiveInterviewRoomPage() {
             />
 
             {/* Floating Student Video Window (Section 9) */}
-            <div className="absolute bottom-14 right-3 sm:right-4 w-36 sm:w-52 rounded-2xl overflow-hidden border border-white/15 bg-[#0D1016]/95 backdrop-blur-xl shadow-2xl">
+            <div className="absolute bottom-3 right-3 sm:right-4 w-32 sm:w-44 z-20 rounded-2xl overflow-hidden border border-white/15 bg-[#0D1016]/95 backdrop-blur-xl shadow-2xl">
               {cameraOn ? (
                 <video
                   ref={videoRef}
@@ -891,50 +985,104 @@ export default function LiveInterviewRoomPage() {
             </div>
           </div>
 
-          {/* Live Camera Body Language & Presence Telemetry */}
-          <div className="glass-card rounded-2xl p-3.5 border border-white/10 space-y-2">
-            <div className="flex items-center justify-between text-[11px]">
+          {/* Live Camera MediaPipe FaceLandmarker Presence Coaching */}
+          <div className="glass-card rounded-2xl p-3.5 border border-white/10 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
               <span className="font-semibold uppercase tracking-wider text-[#C8FF32] flex items-center gap-1.5">
                 <Camera className="w-3.5 h-3.5" />
-                Body Language & Camera CV
+                Presence Coaching (Local)
               </span>
-              <span className={`font-mono px-2 py-0.5 rounded-full text-[10px] ${
-                visualMetrics.active
-                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-600/35"
-                  : "bg-white/[0.04] text-[#9CA3AF]"
-              }`}>
-                {visualMetrics.active ? `${visualMetrics.overallVisualScore}% LIVE` : "CAMERA OFF"}
+              <span
+                className={`font-mono px-2 py-0.5 rounded-full text-[10px] ${
+                  visualMetrics.status === "ready"
+                    ? "bg-[#82F7D8]/15 text-[#82F7D8] border border-[#82F7D8]/35"
+                    : visualMetrics.status === "no_face" || visualMetrics.status === "unavailable" || cameraErr
+                    ? "bg-[#FDA4AF]/15 text-[#FDA4AF] border border-[#FDA4AF]/35"
+                    : "bg-white/[0.04] text-[#B4BCC9]"
+                }`}
+              >
+                {cameraErr
+                  ? "PERMISSION DENIED"
+                  : !cameraOn
+                  ? "CAMERA OFF"
+                  : visualMetrics.status === "loading"
+                  ? "LOADING MODEL"
+                  : visualMetrics.status === "unavailable"
+                  ? "UNAVAILABLE"
+                  : visualMetrics.status === "no_face"
+                  ? "NO FACE"
+                  : visualMetrics.overallVisualScore !== null
+                  ? `${visualMetrics.overallVisualScore}/100 LIVE`
+                  : "MEASURING"}
               </span>
             </div>
-            {cameraOn && visualMetrics.active ? (
-              <div className="space-y-1.5 text-[11px]">
+
+            {cameraErr ? (
+              <p className="text-[11px] text-[#FDA4AF] leading-relaxed">
+                {cameraErr} Your mock interview continues normally without a camera.
+              </p>
+            ) : cameraOn && visualMetrics.status === "unavailable" ? (
+              <p className="text-[11px] text-[#FDA4AF] leading-relaxed">
+                Face tracking unavailable on this browser/device. Interview continues without camera scoring.
+              </p>
+            ) : cameraOn ? (
+              <div className="space-y-2 text-[11px]">
                 <div className="grid grid-cols-2 gap-2">
-                  <div className="rounded-lg bg-white/[0.04] px-2.5 py-1.5">
-                    <span className="text-[#9CA3AF] block text-[10px]">Posture Stability</span>
-                    <strong className="text-white">{visualMetrics.postureStability}% · {visualMetrics.postureLabel}</strong>
-                  </div>
-                  <div className="rounded-lg bg-white/[0.04] px-2.5 py-1.5">
-                    <span className="text-[#9CA3AF] block text-[10px]">Framing</span>
-                    <strong className="text-white">{visualMetrics.framingPresence}% · {visualMetrics.framingLabel}</strong>
-                  </div>
-                  <div className="rounded-lg bg-white/[0.04] px-2.5 py-1.5">
-                    <span className="text-[#9CA3AF] block text-[10px]">Eye-Line Alignment</span>
-                    <strong className="text-[#C8FF32]">{visualMetrics.eyeAlignment}%</strong>
-                  </div>
-                  <div className="rounded-lg bg-white/[0.04] px-2.5 py-1.5">
-                    <span className="text-[#9CA3AF] block text-[10px]">Lighting Clarity</span>
-                    <strong className="text-white">{visualMetrics.lightingClarity}%</strong>
-                  </div>
+                  {[
+                    ["Eye Line (35%)", visualMetrics.eyeAlignment, visualMetrics.eyeLabel, "text-[#C8FF32]"],
+                    ["Lighting (20%)", visualMetrics.lightingClarity, visualMetrics.lightingLabel, "text-white"],
+                    ["Framing (20%)", visualMetrics.framingPresence, visualMetrics.framingLabel, "text-white"],
+                    ["Head Posture (25%)", visualMetrics.postureStability, visualMetrics.postureLabel, "text-[#82F7D8]"],
+                  ].map(([title, scoreVal, labelVal, colorCls]) => (
+                    <div key={title} className="rounded-lg bg-white/[0.04] px-2.5 py-1.5">
+                      <span className="text-[#B4BCC9] block text-[10px]">{title}</span>
+                      <strong className={`${colorCls} block`}>
+                        {scoreVal === null ? labelVal || "Measuring" : `${scoreVal}% · ${labelVal}`}
+                      </strong>
+                    </div>
+                  ))}
                 </div>
-                <p className="text-[10px] text-[#9CA3AF]">
-                  <strong className="text-white">Coach Tip:</strong> {visualMetrics.liveTip}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={calibrateEyeLine}
+                    disabled={visualMetrics.status !== "ready" || visualMetrics.calibrationState === "calibrating"}
+                    className="btn-secondary text-[11px] px-3 py-1.5 min-h-[36px] border-[#9D8CFF]/45 text-[#B9ADFF]"
+                  >
+                    {visualMetrics.calibrationState === "calibrating"
+                      ? "Calibrating (2s)..."
+                      : visualMetrics.calibrationState === "calibrated"
+                      ? "Recalibrate eye line"
+                      : "Calibrate eye line"}
+                  </button>
+                  <span className="text-[10px] font-mono text-[#B4BCC9]">
+                    {visualMetrics.calibrationState === "calibrated"
+                      ? "Calibrated"
+                      : visualMetrics.calibrationState === "rejected"
+                      ? "Hold still & retry"
+                      : visualMetrics.delegate
+                      ? `MediaPipe ${visualMetrics.delegate}`
+                      : "On-device"}
+                  </span>
+                </div>
+
+                {visualMetrics.calibrationMessage && (
+                  <p className="text-[10px] text-[#B9ADFF] leading-snug">
+                    {visualMetrics.calibrationMessage}
+                  </p>
+                )}
+
+                <p className="text-[10px] text-[#D5DAE3] leading-relaxed">
+                  <strong className="text-[#C8FF32]">Coaching Tip:</strong> {visualMetrics.liveTip}
+                </p>
+                <p className="text-[10px] text-[#B4BCC9] leading-snug">
+                  Analyzed on your device (never uploaded or saved). Head-only posture coaching hints — not personality judgement.
                 </p>
               </div>
             ) : (
-              <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-                {cameraOn
-                  ? "Initializing browser-local frame telemetry..."
-                  : "Enable Camera in the bottom bar to measure posture, framing, lighting & eye-line alignment for your report (processed locally; never uploaded)."}
+              <p className="text-[11px] text-[#B4BCC9] leading-relaxed">
+                Optional: Enable Camera in the bottom bar for browser-local MediaPipe coaching (frames stay strictly on your device; interview works cleanly without a camera).
               </p>
             )}
           </div>
@@ -988,7 +1136,11 @@ export default function LiveInterviewRoomPage() {
                   }`}
                 >
                   <p className={`text-[10px] font-bold uppercase tracking-wider mb-0.5 ${item.speaker === "interviewer" ? "text-[#C8FF32]" : "text-[#C8FF32]"}`}>
-                    {item.speaker === "interviewer" ? profileMeta.name : "You"}
+                    {item.speaker === "interviewer"
+                      ? (item.speaker_profile_id
+                          ? resolveInterviewerProfile(item.speaker_profile_id).name
+                          : profileMeta.name)
+                      : "You"}
                   </p>
                   <p className="leading-relaxed">{item.text}</p>
                 </div>

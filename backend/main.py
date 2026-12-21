@@ -17,11 +17,13 @@ def _ensure_schema_columns() -> None:
     insp = inspect(engine)
     migrations = [
         ("interview_sessions", "interviewer_profile", "VARCHAR(48) DEFAULT 'male-hr'"),
+        ("interview_sessions", "interviewer_panel", "JSON DEFAULT '[]'"),
         ("interview_sessions", "interviewer_personality", "VARCHAR(32) DEFAULT 'hr'"),
         ("interview_sessions", "target_duration_minutes", "INTEGER DEFAULT 15"),
         ("interview_sessions", "visual_metrics", "JSON DEFAULT '{}'"),
         ("interview_turns", "interviewer_emotion", "VARCHAR(32) DEFAULT 'attentive'"),
         ("interview_turns", "conversational_reaction", "TEXT DEFAULT ''"),
+        ("interview_turns", "speaker_profile_id", "VARCHAR(48) DEFAULT 'hr-1'"),
     ]
     with engine.begin() as conn:
         for table, col, ddl in migrations:
@@ -58,6 +60,8 @@ def create_app() -> FastAPI:
         "http://127.0.0.1:5173",
         "http://localhost:5190",
         "http://127.0.0.1:5190",
+        "http://localhost:5250",
+        "http://127.0.0.1:5250",
         "http://localhost:4173",
     ]
     app.add_middleware(

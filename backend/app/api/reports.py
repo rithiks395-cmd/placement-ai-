@@ -461,3 +461,254 @@ def toggle_plan_task(
         "is_completed": task.is_completed,
         "completed_at": task.completed_at.isoformat() if task.completed_at else None,
     }
+
+
+@router.get("/reports/{session_id}/mobile-qr")
+def get_mobile_report_qr(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.report_delivery import create_mobile_report_token
+
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.user_id != current_user.id and current_user.role not in {"admin", "placement_officer"}:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    if not session.report:
+        raise HTTPException(status_code=404, detail="Report has not been generated for this session.")
+
+    owner = db.query(User).filter(User.id == session.user_id).first() or current_user
+    token = create_mobile_report_token(session.id, owner.id)
+    return {
+        "token": token,
+        "mobile_path": f"/mobile-report?token={token}",
+        "pdf_api_path": f"/api/reports/mobile-download/{token}/pdf",
+        "recipient_email": owner.email,
+    }
+
+
+class EmailReportRequest(BaseModel):
+    mobile_base_url: str = ""
+
+
+@router.post("/reports/{session_id}/email")
+def send_report_email_endpoint(
+    session_id: str,
+    payload: EmailReportRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.core.config import get_settings
+    from app.services.report_delivery import send_session_report_to_user_email
+
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.user_id != current_user.id and current_user.role not in {"admin", "placement_officer"}:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    if not session.report:
+        raise HTTPException(status_code=404, detail="Report has not been generated for this session.")
+
+    recipient_user = db.query(User).filter(User.id == session.user_id).first() or current_user
+    base_url = (payload.mobile_base_url if payload else "") or get_settings().frontend_origin
+    return send_session_report_to_user_email(
+        session_id=session.id,
+        user=recipient_user,
+        db=db,
+        mobile_base_url=base_url,
+    )
+
+
+@router.get("/reports/mobile-view/{token}")
+def get_mobile_report_view(token: str, db: Session = Depends(get_db)):
+    from app.services.report_delivery import (
+        decode_mobile_report_token,
+        load_session_report_bundle,
+    )
+
+    try:
+        claims = decode_mobile_report_token(token)
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Mobile report QR link is invalid or expired.",
+        )
+
+    bundle = load_session_report_bundle(claims.get("sub", ""), db)
+    if not bundle:
+        raise HTTPException(status_code=404, detail="Report not found.")
+
+    session, _, session_data, report_data, turn_dicts = bundle
+    owner = db.query(User).filter(User.id == session.user_id).first()
+    return {
+        "candidate_name": owner.full_name if owner else "Candidate",
+        "candidate_email": owner.email if owner else "",
+        "session": session_data,
+        "report": report_data,
+        "turns": turn_dicts,
+        "pdf_download_path": f"/api/reports/mobile-download/{token}/pdf",
+    }
+
+
+@router.get("/reports/mobile-download/{token}/pdf")
+def download_mobile_report_pdf(token: str, db: Session = Depends(get_db)):
+    from fastapi import Response
+    from app.services.report_delivery import (
+        build_pdf_for_session,
+        decode_mobile_report_token,
+    )
+
+    try:
+        claims = decode_mobile_report_token(token)
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Mobile report download link is invalid or expired.",
+        )
+
+    session_id = claims.get("sub", "")
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session or not session.report:
+        raise HTTPException(status_code=404, detail="Report not found.")
+
+    owner = db.query(User).filter(User.id == session.user_id).first()
+    pdf_bytes = build_pdf_for_session(
+        session_id=session.id,
+        candidate_name=owner.full_name if owner else "Candidate",
+        db=db,
+    )
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="Report PDF unavailable.")
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="placement-ai-report-{session.id[:8]}.pdf"'
+        },
+    )
+
+
+class SmtpConfigRequest(BaseModel):
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+    send_test_email: bool = False
+
+
+@router.get("/reports/smtp/status")
+def get_smtp_status(current_user: User = Depends(get_current_user)):
+    from app.core.config import get_settings
+
+    s = get_settings()
+    return {
+        "configured": bool(s.smtp_host and (s.smtp_user or s.smtp_from)),
+        "smtp_host": s.smtp_host,
+        "smtp_port": s.smtp_port,
+        "smtp_user": s.smtp_user,
+        "smtp_from": s.smtp_from or s.smtp_user,
+        "smtp_use_tls": s.smtp_use_tls,
+        "recipient_email": current_user.email,
+    }
+
+
+@router.post("/reports/smtp/config")
+def save_smtp_config(
+    payload: SmtpConfigRequest,
+    current_user: User = Depends(get_current_user),
+):
+    import os
+    from pathlib import Path
+    from app.core.config import BACKEND_DIR, get_settings
+    from app.services.email_service import send_interview_report_email
+
+    updates = {
+        "SMTP_HOST": payload.smtp_host.strip(),
+        "SMTP_PORT": str(int(payload.smtp_port or 587)),
+        "SMTP_USER": payload.smtp_user.strip(),
+        "SMTP_FROM": (payload.smtp_from or payload.smtp_user).strip(),
+        "SMTP_USE_TLS": "true" if payload.smtp_use_tls else "false",
+    }
+    if payload.smtp_password:
+        updates["SMTP_PASSWORD"] = payload.smtp_password.strip()
+
+    for k, v in updates.items():
+        os.environ[k] = v
+
+    env_path: Path = BACKEND_DIR / ".env"
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    new_lines: list[str] = []
+    seen_keys: set[str] = set()
+    for line in existing_lines:
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                new_lines.append(f'{key}="{updates[key]}"')
+                seen_keys.add(key)
+                continue
+        new_lines.append(line)
+    for k, v in updates.items():
+        if k not in seen_keys:
+            new_lines.append(f'{k}="{v}"')
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+    get_settings.cache_clear()
+
+    test_result = None
+    if payload.send_test_email and updates["SMTP_HOST"]:
+        test_result = send_interview_report_email(
+            to_email=current_user.email,
+            candidate_name=current_user.full_name,
+            session_data={"id": "smtp-check", "role_title": "SMTP Connectivity Verification", "company_name": "PLACEMENT AI"},
+            report_data={
+                "overall_score": 100.0,
+                "readiness_verdict": "SMTP Auto-Email Enabled",
+                "executive_summary": "Automatic email report delivery to your signed-in account is now active.",
+                "strengths": ["Instant PDF report delivery configured cleanly"],
+                "learning_recommendations": [],
+            },
+            pdf_bytes=None,
+        )
+
+    return {
+        "saved": True,
+        "configured": bool(updates["SMTP_HOST"]),
+        "test_delivery": test_result,
+    }
+
+
+class DemoEmailReportRequest(BaseModel):
+    session: dict[str, Any] = {}
+    report: dict[str, Any] = {}
+    turns: list[dict[str, Any]] = []
+    mobile_base_url: str = ""
+
+
+@router.post("/reports/demo-email")
+def send_demo_report_email(
+    payload: DemoEmailReportRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.email_service import send_interview_report_email
+    from app.services.pdf_report import generate_interview_report_pdf
+
+    pdf_bytes = generate_interview_report_pdf(
+        candidate_name=current_user.full_name,
+        session_data=payload.session or {"role_title": "AI Mock Interview"},
+        report_data=payload.report or {"overall_score": 0},
+        turns=payload.turns or [],
+    )
+    delivery = send_interview_report_email(
+        to_email=current_user.email,
+        candidate_name=current_user.full_name,
+        session_data=payload.session or {"id": "demo", "role_title": "AI Mock Interview"},
+        report_data=payload.report or {"overall_score": 0},
+        pdf_bytes=pdf_bytes,
+    )
+    return {"email_delivery": delivery}

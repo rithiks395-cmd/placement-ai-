@@ -1,314 +1,375 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getSharedFaceLandmarker } from "../utils/faceLandmarker";
+import {
+  computeEyeLineMetric,
+  computeFramingMetric,
+  computeLightingMetric,
+  computeOverallPresenceScore,
+  computePostureMetric,
+  evaluateEyeCalibration,
+  extractBlendshapeMap,
+  extractFaceBounds,
+  selectCoachingTip,
+  summarizePresenceSession,
+} from "../utils/faceMetrics";
 
-const SAMPLE_W = 96;
-const SAMPLE_H = 72;
+const SAMPLE_INTERVAL_MS = 150;
+const UI_UPDATE_EVERY_N = 3;
+const DROPOUT_GRACE_SAMPLES = 4;
+const POSTURE_WINDOW_MS = 4000;
+const CALIBRATION_DURATION_MS = 2000;
 
-function clampScore(v) {
-  return Math.round(Math.max(0, Math.min(100, v)));
-}
+const INITIAL_METRICS = {
+  active: false,
+  status: "off", // off | loading | measuring | ready | no_face | unavailable
+  delegate: "",
+  overallVisualScore: null,
+  eyeAlignment: null,
+  eyeLabel: "Measuring",
+  lightingClarity: null,
+  lightingLabel: "Measuring",
+  framingPresence: null,
+  framingLabel: "Measuring",
+  postureStability: null,
+  postureLabel: "Measuring",
+  liveTip: "Enable camera for local, private eye-line, lighting, framing, and head posture coaching.",
+  samplesAnalyzed: 0,
+  calibrationState: "idle", // idle | calibrating | calibrated | rejected
+  calibrationMessage: "",
+};
 
-function isSkinPixel(r, g, b) {
-  const y = 0.299 * r + 0.587 * g + 0.114 * b;
-  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-  return y > 42 && cb >= 75 && cb <= 132 && cr >= 131 && cr <= 178;
-}
+const ema = (prev, next) =>
+  typeof prev === "number" && Number.isFinite(prev) ? prev * 0.7 + next * 0.3 : next;
 
-/**
- * Browser-local computer vision telemetry analyzer for live webcam frames.
- * Samples frames onto an offscreen canvas in browser memory only (no frames stored or uploaded).
- * Computes real mathematical metrics for Lighting Clarity, Framing/Presence, Head Eye-Line Symmetry,
- * and Posture Stability whenever webcam access is explicitly active.
- */
 export function useBodyLanguageAnalyzer({ videoRef, enabled }) {
+  const [metrics, setMetrics] = useState(INITIAL_METRICS);
+
   const canvasRef = useRef(null);
-  const prevLumaRef = useRef(null);
-  const historyRef = useRef([]);
-  const enabledEverRef = useRef(false);
+  const smoothedRef = useRef(null);
+  const prevEyeRef = useRef(null);
+  const postureHistoryRef = useRef([]);
+  const timelineRef = useRef([]);
+  const calibrationRef = useRef(null);
+  const calibSessionRef = useRef({ active: false, startedAt: 0, samples: [] });
+  const dropoutStreakRef = useRef(0);
+  const sampleTickRef = useRef(0);
+  const lastVideoTimeRef = useRef(-1);
 
-  const [metrics, setMetrics] = useState({
-    active: false,
-    sampleCount: 0,
-    overallVisualScore: 0,
-    postureStability: 0,
-    framingPresence: 0,
-    eyeAlignment: 0,
-    lightingClarity: 0,
-    faceDetectedRatio: 0,
-    postureLabel: "Camera Off",
-    framingLabel: "Camera Off",
-    lightingLabel: "Camera Off",
-    liveTip: "Enable camera if you want live body language & posture coaching.",
-  });
+  const clearTrackedState = useCallback(() => {
+    smoothedRef.current = null;
+    prevEyeRef.current = null;
+    postureHistoryRef.current = [];
+    dropoutStreakRef.current = 0;
+  }, []);
 
-  if (enabled) enabledEverRef.current = true;
+  const resetVisualMetrics = useCallback(() => {
+    clearTrackedState();
+    timelineRef.current = [];
+    calibrationRef.current = null;
+    calibSessionRef.current = { active: false, startedAt: 0, samples: [] };
+    sampleTickRef.current = 0;
+    lastVideoTimeRef.current = -1;
+    setMetrics(INITIAL_METRICS);
+  }, [clearTrackedState]);
+
+  const calibrateEyeLine = useCallback(() => {
+    if (!enabled) return;
+    calibSessionRef.current = {
+      active: true,
+      startedAt: performance.now(),
+      samples: [],
+    };
+    setMetrics((m) => ({
+      ...m,
+      calibrationState: "calibrating",
+      calibrationMessage: "Hold steady and look at the interviewer's face for 2 seconds...",
+    }));
+  }, [enabled]);
 
   useEffect(() => {
     if (!enabled) {
-      prevLumaRef.current = null;
-      setMetrics((prev) => ({
-        ...prev,
-        active: false,
-        postureLabel: prev.sampleCount > 0 ? prev.postureLabel : "Camera Off",
+      // Clear eye calibration when camera turns off
+      calibrationRef.current = null;
+      calibSessionRef.current = { active: false, startedAt: 0, samples: [] };
+      clearTrackedState();
+      setMetrics((m) => ({
+        ...INITIAL_METRICS,
+        samplesAnalyzed: timelineRef.current.length,
       }));
       return undefined;
     }
 
+    let cancelled = false;
+    let intervalId = null;
+
     if (!canvasRef.current) {
       const c = document.createElement("canvas");
-      c.width = SAMPLE_W;
-      c.height = SAMPLE_H;
+      c.width = 96;
+      c.height = 72;
       canvasRef.current = c;
     }
+    const ctx = canvasRef.current.getContext("2d", { willReadFrequently: true });
 
-    const interval = setInterval(() => {
-      const videoEl = videoRef.current;
-      if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth) return;
+    setMetrics((m) => ({
+      ...m,
+      active: true,
+      status: "loading",
+      calibrationState: calibrationRef.current ? "calibrated" : "idle",
+      liveTip: "Loading self-hosted FaceLandmarker model locally...",
+    }));
 
-      const ctx = canvasRef.current.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.drawImage(videoEl, 0, 0, SAMPLE_W, SAMPLE_H);
+    getSharedFaceLandmarker()
+      .then(({ landmarker, delegate }) => {
+        if (cancelled) return;
 
-      let frame;
-      try {
-        frame = ctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
-      } catch {
-        return;
-      }
+        setMetrics((m) => ({
+          ...m,
+          active: true,
+          status: "measuring",
+          delegate,
+          liveTip: "Measuring presence metrics from your webcam...",
+        }));
 
-      const lumaPlane = new Float32Array(SAMPLE_W * SAMPLE_H);
-      let portraitLumaSum = 0;
-      let portraitPixels = 0;
+        intervalId = setInterval(() => {
+          if (cancelled) return;
+          const video = videoRef?.current;
+          if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+            return;
+          }
 
-      let skinCount = 0;
-      let skinSumX = 0;
-      let skinSumY = 0;
-      let leftSkin = 0;
-      let rightSkin = 0;
+          // Skip identical repeated frames cleanly
+          if (video.currentTime === lastVideoTimeRef.current) {
+            return;
+          }
+          lastVideoTimeRef.current = video.currentTime;
 
-      for (let y = 0; y < SAMPLE_H; y += 1) {
-        for (let x = 0; x < SAMPLE_W; x += 1) {
-          const idx = (y * SAMPLE_W + x) * 4;
-          const r = frame[idx];
-          const g = frame[idx + 1];
-          const b = frame[idx + 2];
-          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          lumaPlane[y * SAMPLE_W + x] = lum;
+          const nowMs = performance.now();
+          let result = null;
+          try {
+            result = landmarker.detectForVideo(video, nowMs);
+          } catch {
+            return;
+          }
 
-          if (x >= 18 && x <= 78 && y >= 6 && y <= 62) {
-            portraitLumaSum += lum;
-            portraitPixels += 1;
+          const landmarks = result?.faceLandmarks?.[0];
+          const matrix = result?.facialTransformationMatrixes?.[0];
+          const blendshapes = result?.faceBlendshapes;
 
-            if (isSkinPixel(r, g, b)) {
-              skinCount += 1;
-              skinSumX += x;
-              skinSumY += y;
-              if (x < SAMPLE_W / 2) leftSkin += 1;
-              else rightSkin += 1;
+          if (!landmarks || !matrix) {
+            dropoutStreakRef.current += 1;
+            if (dropoutStreakRef.current < DROPOUT_GRACE_SAMPLES) {
+              return;
+            }
+            // >= 4 consecutive dropouts: show No Face, clear smoothed values, record 0 in timeline
+            clearTrackedState();
+            timelineRef.current.push({
+              faceVisible: false,
+              eyeLine: 0,
+              lighting: 0,
+              framing: 0,
+              posture: 0,
+              overall: 0,
+            });
+            setMetrics((m) => ({
+              ...m,
+              active: true,
+              status: "no_face",
+              overallVisualScore: null,
+              eyeAlignment: null,
+              eyeLabel: "No Face",
+              lightingClarity: null,
+              lightingLabel: "No Face",
+              framingPresence: null,
+              framingLabel: "No Face",
+              postureStability: null,
+              postureLabel: "No Face",
+              samplesAnalyzed: timelineRef.current.length,
+              liveTip: "No face detected in frame. Center yourself cleanly in view of the camera.",
+            }));
+            return;
+          }
+
+          dropoutStreakRef.current = 0;
+          const aspectRatio = video.videoWidth / video.videoHeight;
+          const faceBounds = extractFaceBounds(landmarks);
+          const bmap = extractBlendshapeMap(blendshapes);
+
+          const eyeRes = computeEyeLineMetric({
+            landmarks,
+            matrix,
+            blendshapes: bmap,
+            aspectRatio,
+            calibration: calibrationRef.current,
+            previousReading: prevEyeRef.current,
+          });
+          if (eyeRes && !eyeRes.isBlinkHeld) {
+            prevEyeRef.current = eyeRes;
+          }
+
+          // Handle active 2-second calibration recording
+          let nextCalibState = calibrationRef.current ? "calibrated" : "idle";
+          let nextCalibMsg = "";
+          if (calibSessionRef.current.active) {
+            if (eyeRes && !eyeRes.isBlinkHeld) {
+              calibSessionRef.current.samples.push({
+                gazeYawDeg: eyeRes.gazeYawDeg,
+                gazePitchDeg: eyeRes.gazePitchDeg,
+              });
+            }
+            if (nowMs - calibSessionRef.current.startedAt >= CALIBRATION_DURATION_MS) {
+              const evalCalib = evaluateEyeCalibration(calibSessionRef.current.samples);
+              calibSessionRef.current.active = false;
+              if (evalCalib.ok) {
+                calibrationRef.current = evalCalib.calibration;
+                nextCalibState = "calibrated";
+                nextCalibMsg = evalCalib.message;
+              } else {
+                nextCalibState = "rejected";
+                nextCalibMsg = evalCalib.message;
+              }
+            } else {
+              nextCalibState = "calibrating";
+              nextCalibMsg = "Calibrating eye line (2s)... hold gaze steady on interviewer.";
             }
           }
-        }
-      }
 
-      const meanLuma = portraitPixels > 0 ? portraitLumaSum / portraitPixels : 0;
-      // Ideal front-lit webcam range ~ 90..178
-      let lightingClarity = 100;
-      let lightingLabel = "Balanced Lighting";
-      if (meanLuma < 85) {
-        lightingClarity = clampScore((meanLuma / 85) * 85);
-        lightingLabel = "Low Light (Brighten Front)";
-      } else if (meanLuma > 195) {
-        lightingClarity = clampScore(100 - ((meanLuma - 195) / 60) * 55);
-        lightingLabel = "Overexposed / Backlit";
-      } else {
-        lightingClarity = clampScore(88 + (1 - Math.abs(meanLuma - 134) / 60) * 12);
-      }
+          // Snapshot frame to 96x72 canvas for face vs background luminance
+          let lightRes = null;
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, 96, 72);
+            const imgData = ctx.getImageData(0, 0, 96, 72);
+            lightRes = computeLightingMetric(imgData.data, 96, 72, faceBounds);
+          }
 
-      // Subject framing & presence
-      const roiArea = (78 - 18 + 1) * (62 - 6 + 1);
-      const skinRatio = skinCount / roiArea;
-      const faceDetected = skinRatio >= 0.015;
+          const frameRes = computeFramingMetric(faceBounds, { isMirrored: false });
 
-      let framingPresence = 25;
-      let eyeAlignment = 30;
-      let framingLabel = "Subject Not Clearly Framed";
+          // Append 3D position to 4-second sliding posture window
+          if (eyeRes?.headPose?.positionCm) {
+            postureHistoryRef.current.push({
+              t: nowMs,
+              ...eyeRes.headPose.positionCm,
+              rollDeg: eyeRes.headPose.rollDeg,
+            });
+            postureHistoryRef.current = postureHistoryRef.current.filter(
+              (item) => nowMs - item.t <= POSTURE_WINDOW_MS
+            );
+          }
+          const postureRes = computePostureMetric(postureHistoryRef.current);
 
-      if (faceDetected) {
-        const cx = skinSumX / skinCount / SAMPLE_W; // 0..1
-        const cy = skinSumY / skinCount / SAMPLE_H; // 0..1
-        const dx = Math.abs(cx - 0.5);
-        const dyIdeal = Math.abs(cy - 0.39); // upper-third rule for eye line
+          const rawEye = eyeRes?.score ?? null;
+          const rawLight = lightRes?.score ?? null;
+          const rawFrame = frameRes?.score ?? null;
+          const rawPosture = postureRes?.score ?? null;
+          const rawOverall = computeOverallPresenceScore({
+            eyeLine: rawEye,
+            lighting: rawLight,
+            framing: rawFrame,
+            posture: rawPosture,
+          });
 
-        framingPresence = clampScore(100 - dx * 210 - dyIdeal * 140);
-        if (dx > 0.14) {
-          framingLabel = cx < 0.5 ? "Shift Slightly Right" : "Shift Slightly Left";
-        } else if (cy > 0.56) {
-          framingLabel = "Raise Camera / Sit Taller";
-        } else if (cy < 0.22) {
-          framingLabel = "Lower Camera Slightly";
-        } else {
-          framingLabel = "Well Centered";
-        }
+          const prevS = smoothedRef.current || {};
+          const nextSmoothed = {
+            eye: rawEye !== null ? Math.round(ema(prevS.eye, rawEye)) : prevS.eye ?? null,
+            lighting:
+              rawLight !== null ? Math.round(ema(prevS.lighting, rawLight)) : prevS.lighting ?? null,
+            framing:
+              rawFrame !== null ? Math.round(ema(prevS.framing, rawFrame)) : prevS.framing ?? null,
+            posture:
+              rawPosture !== null ? Math.round(ema(prevS.posture, rawPosture)) : prevS.posture ?? null,
+          };
+          nextSmoothed.overall = computeOverallPresenceScore({
+            eyeLine: nextSmoothed.eye,
+            lighting: nextSmoothed.lighting,
+            framing: nextSmoothed.framing,
+            posture: nextSmoothed.posture,
+          });
+          smoothedRef.current = nextSmoothed;
 
-        // Left/right facial balance + vertical eye-line checks approximate camera engagement
-        const balance =
-          skinCount > 0 ? 1 - Math.abs(leftSkin - rightSkin) / Math.max(1, skinCount) : 0;
-        eyeAlignment = clampScore(68 * balance + 32 * Math.max(0, 1 - dyIdeal * 2.4));
-      }
+          timelineRef.current.push({
+            faceVisible: true,
+            eyeLine: nextSmoothed.eye,
+            lighting: nextSmoothed.lighting,
+            framing: nextSmoothed.framing,
+            posture: nextSmoothed.posture,
+            overall: nextSmoothed.overall,
+          });
 
-      // Temporal motion energy for Posture Stability
-      let mad = 2.0;
-      if (prevLumaRef.current) {
-        let diffSum = 0;
-        for (let i = 0; i < lumaPlane.length; i += 1) {
-          diffSum += Math.abs(lumaPlane[i] - prevLumaRef.current[i]);
-        }
-        mad = diffSum / lumaPlane.length;
-      }
-      prevLumaRef.current = lumaPlane;
+          sampleTickRef.current += 1;
+          const shouldPushUi =
+            sampleTickRef.current === 1 ||
+            sampleTickRef.current % UI_UPDATE_EVERY_N === 0 ||
+            nextCalibState === "calibrated" ||
+            nextCalibState === "rejected";
 
-      let postureStability = 88;
-      let postureLabel = "Composed & Steady";
-      if (!faceDetected && mad < 0.4) {
-        postureStability = 35;
-        postureLabel = "No Presence in Frame";
-      } else if (mad > 11) {
-        postureStability = clampScore(95 - (mad - 11) * 4.5);
-        postureLabel = "Excessive Sway / Movement";
-      } else if (mad > 6.5) {
-        postureStability = clampScore(94 - (mad - 6.5) * 3.0);
-        postureLabel = "Active Gestures";
-      } else {
-        postureStability = clampScore(88 + (1 - Math.abs(mad - 2.4) / 4.5) * 10);
-      }
-
-      const overallVisualScore = clampScore(
-        0.30 * postureStability +
-          0.25 * framingPresence +
-          0.25 * eyeAlignment +
-          0.20 * lightingClarity
-      );
-
-      let liveTip = "Strong posture, framing, and studio lighting.";
-      if (!faceDetected) {
-        liveTip = "Ensure your face and upper shoulders stay visible inside the camera tile.";
-      } else if (lightingClarity < 65) {
-        liveTip = "Face looks dim or backlit—add light in front of you for clearer visibility.";
-      } else if (framingPresence < 68) {
-        liveTip = `${framingLabel} to align cleanly with the interviewer's eye line.`;
-      } else if (postureStability < 68) {
-        liveTip = "Keep shoulders steady and avoid rapid swaying while explaining.";
-      }
-
-      const sample = {
-        lightingClarity,
-        framingPresence,
-        eyeAlignment,
-        postureStability,
-        faceDetected: faceDetected ? 1 : 0,
-        overallVisualScore,
-      };
-      historyRef.current.push(sample);
-      if (historyRef.current.length > 600) {
-        historyRef.current.shift();
-      }
-
-      setMetrics({
-        active: true,
-        sampleCount: historyRef.current.length,
-        overallVisualScore,
-        postureStability,
-        framingPresence,
-        eyeAlignment,
-        lightingClarity,
-        faceDetectedRatio: Math.round(
-          (historyRef.current.reduce((s, x) => s + x.faceDetected, 0) /
-            historyRef.current.length) *
-            100
-        ),
-        postureLabel,
-        framingLabel,
-        lightingLabel,
-        liveTip,
+          if (shouldPushUi) {
+            const tip = selectCoachingTip({
+              eyeLine: eyeRes ? { ...eyeRes, score: nextSmoothed.eye } : null,
+              lighting: lightRes ? { ...lightRes, score: nextSmoothed.lighting } : null,
+              framing: frameRes ? { ...frameRes, score: nextSmoothed.framing } : null,
+              posture: postureRes ? { ...postureRes, score: nextSmoothed.posture } : null,
+            });
+            setMetrics((m) => ({
+              ...m,
+              active: true,
+              status: "ready",
+              delegate,
+              overallVisualScore: nextSmoothed.overall,
+              eyeAlignment: nextSmoothed.eye,
+              eyeLabel: eyeRes?.label || "Measuring",
+              lightingClarity: nextSmoothed.lighting,
+              lightingLabel: lightRes?.label || "Measuring",
+              framingPresence: nextSmoothed.framing,
+              framingLabel: frameRes?.label || "Measuring",
+              postureStability: nextSmoothed.posture,
+              postureLabel: postureRes?.label || (nextSmoothed.posture === null ? "Measuring" : "Composed & Steady"),
+              liveTip: tip,
+              samplesAnalyzed: timelineRef.current.length,
+              calibrationState: nextCalibState,
+              calibrationMessage: nextCalibMsg || m.calibrationMessage,
+            }));
+          }
+        }, SAMPLE_INTERVAL_MS);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setMetrics((m) => ({
+          ...m,
+          active: false,
+          status: "unavailable",
+          overallVisualScore: null,
+          eyeAlignment: null,
+          eyeLabel: "Unavailable",
+          lightingClarity: null,
+          lightingLabel: "Unavailable",
+          framingPresence: null,
+          framingLabel: "Unavailable",
+          postureStability: null,
+          postureLabel: "Unavailable",
+          liveTip:
+            err?.message ||
+            "Face tracking unavailable on this device. Your AI interview continues normally.",
+        }));
       });
-    }, 260);
 
-    return () => clearInterval(interval);
-  }, [enabled, videoRef]);
-
-  const resetVisualMetrics = useCallback(() => {
-    historyRef.current = [];
-    prevLumaRef.current = null;
-    enabledEverRef.current = Boolean(enabled);
-  }, [enabled]);
-
-  const getSessionSummary = useCallback(() => {
-    const samples = historyRef.current;
-    if (!samples.length && !enabledEverRef.current) {
-      return {
-        camera_enabled: false,
-        samples_analyzed: 0,
-        analysis_method: "browser_local_pixel_cv_telemetry",
-        privacy_note:
-          "Webcam was not enabled during this interview; no visual body-language metrics recorded.",
-      };
-    }
-    if (!samples.length) {
-      return {
-        camera_enabled: true,
-        samples_analyzed: 0,
-        analysis_method: "browser_local_pixel_cv_telemetry",
-        overall_visual_score: 0,
-        privacy_note:
-          "Camera was enabled briefly without captured frames; no body-language metrics computed.",
-      };
-    }
-
-    const avg = (key) =>
-      Math.round((samples.reduce((s, x) => s + x[key], 0) / samples.length) * 10) / 10;
-
-    const posture = avg("postureStability");
-    const framing = avg("framingPresence");
-    const eye = avg("eyeAlignment");
-    const lighting = avg("lightingClarity");
-    const faceRatio = Math.round(
-      (samples.reduce((s, x) => s + x.faceDetected, 0) / samples.length) * 100
-    );
-    const overall = avg("overallVisualScore");
-
-    const strengths = [];
-    const improvements = [];
-    if (posture >= 75) strengths.push("Steady, composed upper-body interview posture");
-    else improvements.push("Minimize rapid shoulder sway and keep posture anchored");
-
-    if (framing >= 75 && faceRatio >= 80) strengths.push("Consistent centered camera framing");
-    else improvements.push("Keep face centered in upper-middle third of webcam frame");
-
-    if (eye >= 75) strengths.push("Consistent webcam eye-line symmetry and engagement");
-    else improvements.push("Look directly toward the webcam lens rather than off-screen");
-
-    if (lighting >= 75) strengths.push("Clear front studio lighting visibility");
-    else improvements.push("Position a soft light source in front of your face to improve clarity");
-
-    return {
-      camera_enabled: true,
-      analysis_method: "browser_local_pixel_cv_telemetry",
-      samples_analyzed: samples.length,
-      duration_tracked_seconds: Math.round(samples.length * 0.26),
-      overall_visual_score: overall,
-      posture_stability: posture,
-      framing_presence: framing,
-      eye_camera_alignment: eye,
-      lighting_clarity: lighting,
-      face_detected_ratio: faceRatio,
-      strengths: strengths.length ? strengths : ["Completed visual camera presence session"],
-      improvements: improvements.length
-        ? improvements
-        : ["Maintain calm breathing and natural conversational nods"],
-      privacy_note:
-        "Computed locally in browser from live webcam pixels (posture motion, skin-centroid framing, luma symmetry, lighting); zero video frames uploaded or saved.",
+    return () => {
+      cancelled = true;
+      if (intervalId) clearInterval(intervalId);
     };
-  }, []);
+  }, [enabled, videoRef, clearTrackedState]);
 
-  return { metrics, resetVisualMetrics, getSessionSummary };
+  const getSessionSummary = useCallback(
+    () =>
+      summarizePresenceSession(timelineRef.current, {
+        eyeCalibrated: Boolean(calibrationRef.current),
+        sampleIntervalMs: SAMPLE_INTERVAL_MS,
+      }),
+    []
+  );
+
+  return {
+    metrics,
+    calibrateEyeLine,
+    resetVisualMetrics,
+    getSessionSummary,
+  };
 }

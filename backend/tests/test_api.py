@@ -446,7 +446,7 @@ class PlacementAITestSuite(unittest.TestCase):
         data = prof.json()
         self.assertFalse(data["photorealistic_configured"])
         profile_ids = {p["id"] for p in data["profiles"]}
-        self.assertEqual(profile_ids, {"female-hr", "male-hr", "male-tech", "female-tech"})
+        self.assertEqual(profile_ids, {"female-hr", "male-hr", "male-tech", "female-tech", "founder"})
         personality_ids = {p["id"] for p in data["personalities"]}
         self.assertEqual(personality_ids, {"hr", "technical", "strict", "friendly"})
 
@@ -826,6 +826,111 @@ class PlacementAITestSuite(unittest.TestCase):
         pdf = self.client.get(f"/api/reports/{sid}/pdf", headers=headers)
         self.assertEqual(pdf.status_code, 200)
         self.assertTrue(pdf.content.startswith(b"%PDF-1.4"))
+
+    def test_09_qr_mobile_resume_and_email_report_delivery(self):
+        headers = self._auth_header("student@srit.edu", "Student@123")
+
+        # 1. Create QR upload token & verify phone session without bearer header
+        tok_res = self.client.post("/api/resumes/mobile-token", headers=headers)
+        self.assertEqual(tok_res.status_code, 200, tok_res.text)
+        mobile_tok = tok_res.json()["token"]
+
+        sess_res = self.client.get(f"/api/resumes/mobile-session/{mobile_tok}")
+        self.assertEqual(sess_res.status_code, 200, sess_res.text)
+        self.assertTrue(sess_res.json()["valid"])
+
+        # 2. Upload DOCX via phone endpoint using signed token
+        up = self.client.post(
+            f"/api/resumes/mobile-upload/{mobile_tok}",
+            files={
+                "file": (
+                    "phone_scanned_resume.docx",
+                    _make_sample_docx(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        self.assertEqual(up.status_code, 201, up.text)
+        self.assertEqual(up.json()["filename"], "phone_scanned_resume.docx")
+
+        # 3. Verify report email dispatch + mobile QR view + mobile PDF download
+        reps = self.client.get("/api/reports", headers=headers).json()
+        self.assertGreater(len(reps), 0)
+        sid = reps[0]["session_id"]
+
+        qr = self.client.get(f"/api/reports/{sid}/mobile-qr", headers=headers)
+        self.assertEqual(qr.status_code, 200, qr.text)
+        rep_token = qr.json()["token"]
+
+        mob_view = self.client.get(f"/api/reports/mobile-view/{rep_token}")
+        self.assertEqual(mob_view.status_code, 200, mob_view.text)
+        self.assertIn("report", mob_view.json())
+
+        mob_pdf = self.client.get(f"/api/reports/mobile-download/{rep_token}/pdf")
+        self.assertEqual(mob_pdf.status_code, 200)
+        self.assertTrue(mob_pdf.content.startswith(b"%PDF-1.4"))
+
+        # Honest SMTP status when SMTP_HOST is not configured
+        em = self.client.post(f"/api/reports/{sid}/email", headers=headers, json={})
+        self.assertEqual(em.status_code, 200, em.text)
+        self.assertEqual(em.json()["email_delivery"]["status"], "smtp_not_configured")
+        self.assertEqual(em.json()["email_delivery"]["recipient"], "student@srit.edu")
+
+    def test_12_multi_interviewer_panel_and_smtp_status(self):
+        headers = self._auth_header("student@srit.edu", "Student@123")
+        cfg = self.client.post(
+            "/api/interviews/configure",
+            headers=headers,
+            json={
+                "role_title": "Full Stack Developer",
+                "company_name": "ZOHO",
+                "selected_skills": ["React", "FastAPI", "SQL"],
+                "interview_category": "mixed",
+                "difficulty": "adaptive",
+                "mode": "hybrid",
+                "interviewer_profile": "hr-1",
+                "panel_profiles": ["hr-1", "tech-1", "founder"],
+                "interviewer_personality": "hr",
+                "total_questions": 3,
+            },
+        )
+        self.assertEqual(cfg.status_code, 201, cfg.text)
+        sid = cfg.json()["id"]
+        self.assertEqual(cfg.json()["panel_profiles"], ["hr-1", "tech-1", "founder"])
+
+        q1 = AIGeneratedQuestionSchema(question_text="HR Turn 1: Tell me about yourself.", question_type="intro")
+        q2 = AIGeneratedQuestionSchema(question_text="Tech Turn 2: Explain database indexing.", question_type="technical")
+        ev = AIAnswerEvaluationSchema(
+            technical_accuracy=85,
+            relevance=88,
+            completeness=82,
+            communication_clarity=90,
+            problem_solving=85,
+            explanation="Good answer.",
+            should_follow_up=False,
+        )
+        with patch("app.ai_engine.llm_client.LLMClient.is_configured", return_value=True), patch(
+            "app.ai_engine.engine.PlacementAIEngine.generate_next_question",
+            new=AsyncMock(side_effect=[q1, q2]),
+        ), patch(
+            "app.ai_engine.engine.PlacementAIEngine.evaluate_answer",
+            new=AsyncMock(return_value=ev),
+        ):
+            st = self.client.post(f"/api/interviews/{sid}/start", headers=headers)
+            self.assertEqual(st.status_code, 200, st.text)
+            self.assertEqual(st.json()["turns"][0]["speaker_profile_id"], "hr-1")
+
+            ans = self.client.post(
+                f"/api/interviews/{sid}/answer",
+                headers=headers,
+                json={"answer_text": "I build scalable full-stack web apps with React and FastAPI.", "answer_mode": "text"},
+            )
+            self.assertEqual(ans.status_code, 200, ans.text)
+            self.assertEqual(ans.json()["next_turn"]["speaker_profile_id"], "tech-1")
+
+        smtp = self.client.get("/api/reports/smtp/status", headers=headers)
+        self.assertEqual(smtp.status_code, 200)
+        self.assertIn("configured", smtp.json())
 
 
 if __name__ == "__main__":

@@ -385,3 +385,162 @@ def delete_resume(
     db.delete(resume)
     db.commit()
     return {"message": "Resume deleted."}
+
+
+@router.post("/mobile-token")
+def create_mobile_resume_token(
+    current_user: User = Depends(get_current_user),
+):
+    from app.core.security import create_action_token
+
+    token = create_action_token(
+        purpose="mobile_resume_upload",
+        subject=current_user.id,
+        extra={"email": current_user.email, "name": current_user.full_name},
+        expires_minutes=60,
+    )
+    return {
+        "token": token,
+        "expires_in_seconds": 3600,
+        "upload_path": f"/mobile-upload?token={token}",
+    }
+
+
+@router.get("/mobile-session/{token}")
+def verify_mobile_resume_session(token: str, db: Session = Depends(get_db)):
+    from app.core.security import decode_action_token
+
+    try:
+        payload = decode_action_token(token, "mobile_resume_upload")
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="QR upload link is invalid or expired. Generate a fresh QR code on your computer.",
+        )
+
+    user = db.query(User).filter(User.id == payload.get("sub")).first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Student account not found.")
+
+    settings = get_settings()
+    return {
+        "valid": True,
+        "student_name": user.full_name,
+        "email": user.email,
+        "max_size_mb": settings.max_resume_size_mb,
+    }
+
+
+@router.post("/mobile-upload/{token}", status_code=status.HTTP_201_CREATED)
+async def mobile_upload_resume(
+    token: str,
+    file: UploadFile = File(...),
+    llm_headers: dict = Depends(get_llm_override_headers),
+    db: Session = Depends(get_db),
+):
+    from app.core.security import decode_action_token
+
+    try:
+        payload = decode_action_token(token, "mobile_resume_upload")
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="QR upload link is invalid or expired. Generate a new QR code on your computer.",
+        )
+
+    target_user = db.query(User).filter(User.id == payload.get("sub")).first()
+    if not target_user or not target_user.is_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Student account not found.")
+
+    raw_name = Path(file.filename or "mobile_resume.pdf").name
+    ext = Path(raw_name).suffix.lower()
+    if ext not in {".pdf", ".docx"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF and DOCX files are supported.",
+        )
+
+    settings = get_settings()
+    content = await file.read()
+    max_bytes = settings.max_resume_size_mb * 1024 * 1024
+    if not content or len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Resume size must be between 1 byte and {settings.max_resume_size_mb} MB.",
+        )
+
+    _validate_magic_bytes(ext, content)
+
+    try:
+        raw_text, file_type = extract_text_from_file(content, raw_name)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Could not extract text from uploaded file: {exc}",
+        ) from exc
+
+    if not raw_text or len(raw_text.strip()) < 15:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file appears empty or scanned without readable text.",
+        )
+
+    upload_root = Path(settings.upload_dir) / target_user.id
+    upload_root.mkdir(parents=True, exist_ok=True)
+    safe_name = f"{uuid.uuid4().hex}{ext}"
+    stored_path = upload_root / safe_name
+    stored_path.write_bytes(content)
+
+    baseline = extract_baseline_resume_fields(raw_text, fallback_name=target_user.full_name)
+    ai_analysis = {
+        "ai_status": "not_configured",
+        "technical_questions": [],
+        "project_questions": [],
+        "skill_questions": [],
+        "recommended_roles": [],
+        "missing_skills": [],
+        "ats_readiness_score": None,
+        "summary": "",
+    }
+    extracted_final = baseline
+
+    llm = LLMClient(
+        override_key=llm_headers.get("api_key"),
+        override_provider=llm_headers.get("provider"),
+        override_model=llm_headers.get("model"),
+    )
+    if llm.is_configured():
+        engine = PlacementAIEngine(llm)
+        try:
+            ai_res = await engine.analyze_resume(raw_text, baseline)
+            extracted_final = ai_res.extracted.model_dump()
+            ai_analysis = {
+                "ai_status": "completed",
+                "provider": llm.provider,
+                "model": llm.model,
+                "technical_questions": ai_res.technical_questions,
+                "project_questions": ai_res.project_questions,
+                "skill_questions": ai_res.skill_questions,
+                "recommended_roles": ai_res.recommended_roles,
+                "missing_skills": ai_res.missing_skills,
+                "ats_readiness_score": ai_res.ats_readiness_score,
+                "summary": ai_res.summary,
+            }
+        except (AIConfigurationError, AIProviderError) as exc:
+            ai_analysis["ai_status"] = "provider_error"
+            ai_analysis["message"] = str(exc)
+
+    resume = Resume(
+        user_id=target_user.id,
+        filename=raw_name,
+        file_type=file_type,
+        file_size=len(content),
+        stored_path=str(stored_path),
+        raw_text=raw_text,
+        extracted_data=extracted_final,
+        ai_analysis=ai_analysis,
+    )
+    db.add(resume)
+    db.commit()
+    db.refresh(resume)
+    return _serialize_resume(resume)

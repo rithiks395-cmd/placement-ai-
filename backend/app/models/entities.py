@@ -122,7 +122,8 @@ class InterviewSession(Base):
     interview_category: Mapped[str] = mapped_column(String(64), default="mixed")
     difficulty: Mapped[str] = mapped_column(String(32), default="adaptive")
     mode: Mapped[str] = mapped_column(String(32), default="hybrid")
-    interviewer_profile: Mapped[str] = mapped_column(String(48), default="male-hr")
+    interviewer_profile: Mapped[str] = mapped_column(String(48), default="hr-1")
+    interviewer_panel: Mapped[list] = mapped_column(JSON, default=list)
     interviewer_personality: Mapped[str] = mapped_column(String(32), default="hr")
     target_duration_minutes: Mapped[int] = mapped_column(Integer, default=15)
     total_questions: Mapped[int] = mapped_column(Integer, default=6)
@@ -166,6 +167,7 @@ class InterviewTurn(Base):
     difficulty_level: Mapped[str] = mapped_column(String(32), default="medium")
     interviewer_emotion: Mapped[str] = mapped_column(String(32), default="attentive")
     conversational_reaction: Mapped[str] = mapped_column(Text, default="")
+    speaker_profile_id: Mapped[str] = mapped_column(String(48), default="hr-1")
     expected_concepts: Mapped[list] = mapped_column(JSON, default=list)
 
     answer_text: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Brain,
   Check,
@@ -6,12 +6,14 @@ import {
   Loader2,
   Play,
   Plus,
+  QrCode,
   Save,
   Sparkles,
   Trash2,
   UploadCloud,
 } from "lucide-react";
 import DashboardLayout from "../layouts/DashboardLayout";
+import QRCodeCard from "../components/common/QRCodeCard";
 import { PageReveal } from "../animations/MotionPrimitives";
 import { api } from "../services/api";
 import { useNavigate } from "../utils/router";
@@ -26,10 +28,18 @@ export default function ResumeAnalyserPage() {
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
+  const [qrOpen, setQrOpen] = useState(false);
+  const [qrSession, setQrSession] = useState(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const countRef = useRef(0);
 
   const loadResumes = async () => {
     try {
       const list = await api.get("/resumes");
+      if (countRef.current > 0 && list.length > countRef.current && qrOpen) {
+        setMsg("Resume uploaded from phone and synced automatically!");
+      }
+      countRef.current = list.length;
       setResumes(list);
       if (list.length > 0 && !selected) {
         setSelected(list[0]);
@@ -43,6 +53,32 @@ export default function ResumeAnalyserPage() {
   useEffect(() => {
     loadResumes();
   }, []);
+
+  useEffect(() => {
+    if (!qrOpen) return undefined;
+    const iv = setInterval(() => {
+      loadResumes();
+    }, 4000);
+    return () => clearInterval(iv);
+  }, [qrOpen]);
+
+  const handleToggleQr = async () => {
+    if (qrOpen) {
+      setQrOpen(false);
+      return;
+    }
+    setQrLoading(true);
+    setError("");
+    try {
+      const data = await api.post("/resumes/mobile-token", {});
+      setQrSession(data);
+      setQrOpen(true);
+    } catch (err) {
+      setError(err.message || "Could not generate QR mobile upload session.");
+    } finally {
+      setQrLoading(false);
+    }
+  };
 
   const selectResume = (r) => {
     setSelected(r);
@@ -208,15 +244,26 @@ export default function ResumeAnalyserPage() {
                 certifications, and achievements securely.
               </p>
             </label>
-            <button
-              type="button"
-              onClick={handleLoadSampleResume}
-              disabled={uploading}
-              className="btn-secondary text-xs px-3.5 py-2 border-[#C8FF32]/35 text-[#C8FF32]"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              Load Sample Judge Resume (.docx)
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={handleLoadSampleResume}
+                disabled={uploading}
+                className="btn-secondary text-xs px-3.5 py-2 border-[#C8FF32]/35 text-[#C8FF32]"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Load Sample Judge Resume (.docx)
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleQr}
+                disabled={qrLoading}
+                className="btn-secondary text-xs px-3.5 py-2 border-[#9D8CFF]/45 text-[#B9ADFF] min-h-[44px]"
+              >
+                <QrCode className="w-3.5 h-3.5 text-[#9D8CFF]" />
+                {qrLoading ? "Preparing QR..." : qrOpen ? "Hide Phone QR" : "Upload via Phone QR"}
+              </button>
+            </div>
           </div>
 
           <div className="lg:col-span-7 glass-card rounded-2xl p-6">
@@ -265,6 +312,15 @@ export default function ResumeAnalyserPage() {
             )}
           </div>
         </div>
+
+        {qrOpen && qrSession?.upload_path && (
+          <QRCodeCard
+            relativePath={qrSession.upload_path}
+            title="Scan QR Code to Upload Resume from Phone"
+            subtitle="Open your phone camera, scan this code, and pick a PDF or DOCX. This page syncs automatically."
+            accentLabel="QR Sync Active"
+          />
+        )}
 
         {selected && editData && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
