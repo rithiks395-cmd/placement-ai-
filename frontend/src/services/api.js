@@ -102,10 +102,6 @@ export async function apiRequest(path, options = {}) {
     sessionStorage.setItem(STATIC_HOST_KEY, "1");
     return handleStaticPreviewRequest(path, method, body);
   }
-  if (contentType.includes("application/json")) {
-    sessionStorage.removeItem(STATIC_HOST_KEY);
-  }
-
   let data = null;
   if (text) {
     try {
@@ -113,6 +109,10 @@ export async function apiRequest(path, options = {}) {
     } catch {
       data = { detail: text };
     }
+  }
+
+  if (contentType.includes("application/json") && !data?.netlify_serverless) {
+    sessionStorage.removeItem(STATIC_HOST_KEY);
   }
 
   if (!response.ok) {

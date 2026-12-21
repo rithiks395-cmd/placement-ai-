@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
-import { Check, Copy, ExternalLink, Globe, Smartphone } from "lucide-react";
+import { Check, Copy, ExternalLink, Globe, Smartphone, Wifi } from "lucide-react";
+import { useAuth } from "../../context/AuthContext";
 
 /**
- * Reusable high-contrast scannable QR code panel with customizable LAN/hosted origin
- * so users can scan from their phone on local Wi-Fi or deployed domains.
+ * Reusable high-contrast scannable QR code panel with automatic same-Wi-Fi LAN IP
+ * detection and Netlify origin detection so phones can scan immediately.
  */
 export default function QRCodeCard({
   relativePath = "",
@@ -12,12 +13,28 @@ export default function QRCodeCard({
   subtitle = "",
   accentLabel = "Mobile Sync",
 }) {
+  const { systemStatus } = useAuth();
   const [originInput, setOriginInput] = useState(() =>
-    typeof window !== "undefined" ? window.location.origin : "http://localhost:5190"
+    typeof window !== "undefined" ? window.location.origin : "http://localhost:5290"
   );
+  const autoAppliedLanRef = useRef(false);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [copied, setCopied] = useState(false);
   const [qrError, setQrError] = useState("");
+
+  useEffect(() => {
+    if (autoAppliedLanRef.current || typeof window === "undefined") return;
+    const lanIp = systemStatus?.lan_ip;
+    const host = window.location.hostname;
+    if (lanIp && (host === "localhost" || host === "127.0.0.1")) {
+      const portPart = window.location.port ? `:${window.location.port}` : "";
+      const suggested = `${window.location.protocol}//${lanIp}${portPart}`;
+      setOriginInput((prev) =>
+        prev.includes("localhost") || prev.includes("127.0.0.1") ? suggested : prev
+      );
+      autoAppliedLanRef.current = true;
+    }
+  }, [systemStatus?.lan_ip]);
 
   const cleanOrigin = originInput.trim().replace(/\/$/, "");
   const fullUrl = relativePath
@@ -26,6 +43,7 @@ export default function QRCodeCard({
 
   const isLocalhostOnly =
     cleanOrigin.includes("localhost") || cleanOrigin.includes("127.0.0.1");
+  const isLanUrl = Boolean(systemStatus?.lan_ip && cleanOrigin.includes(systemStatus.lan_ip));
 
   useEffect(() => {
     let active = true;
@@ -112,12 +130,17 @@ export default function QRCodeCard({
               placeholder="http://192.168.x.x:5190"
               className="input-field text-xs py-2 font-mono"
             />
-            {isLocalhostOnly && (
+            {isLanUrl ? (
+              <p className="text-[11px] text-[#82F7D8] mt-1 flex items-center gap-1.5 leading-relaxed">
+                <Wifi className="w-3.5 h-3.5 shrink-0" />
+                Auto-detected Wi-Fi LAN origin — scan with any phone on the same Wi-Fi!
+              </p>
+            ) : isLocalhostOnly ? (
               <p className="text-[11px] text-[#B9ADFF] mt-1 leading-relaxed">
                 On local Wi-Fi, replace <code className="text-[#C8FF32]">localhost</code> with your
-                computer&apos;s LAN IP (e.g. <code className="text-white">http://192.168.1.10:5190</code>) so your phone can connect.
+                computer&apos;s LAN IP (e.g. <code className="text-white">http://192.168.1.10:5290</code>) so your phone can connect.
               </p>
-            )}
+            ) : null}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

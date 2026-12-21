@@ -15,11 +15,13 @@ import {
 import DashboardLayout from "../layouts/DashboardLayout";
 import QRCodeCard from "../components/common/QRCodeCard";
 import { PageReveal } from "../animations/MotionPrimitives";
+import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
 import { useNavigate } from "../utils/router";
 
 export default function ResumeAnalyserPage() {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [resumes, setResumes] = useState([]);
   const [selected, setSelected] = useState(null);
   const [editData, setEditData] = useState(null);
@@ -32,13 +34,15 @@ export default function ResumeAnalyserPage() {
   const [qrSession, setQrSession] = useState(null);
   const [qrLoading, setQrLoading] = useState(false);
   const countRef = useRef(0);
+  const loadedOnceRef = useRef(false);
 
   const loadResumes = async () => {
     try {
       const list = await api.get("/resumes");
-      if (countRef.current > 0 && list.length > countRef.current && qrOpen) {
+      if (loadedOnceRef.current && list.length > countRef.current && qrOpen) {
         setMsg("Resume uploaded from phone and synced automatically!");
       }
+      loadedOnceRef.current = true;
       countRef.current = list.length;
       setResumes(list);
       if (list.length > 0 && !selected) {
@@ -56,11 +60,28 @@ export default function ResumeAnalyserPage() {
 
   useEffect(() => {
     if (!qrOpen) return undefined;
-    const iv = setInterval(() => {
+    const iv = setInterval(async () => {
+      if (qrSession?.netlify_serverless && qrSession?.token) {
+        try {
+          const inbox = await api.get(`/resumes/mobile-inbox/${encodeURIComponent(qrSession.token)}`);
+          if (inbox?.resume) {
+            setResumes((prev) => {
+              if (prev.some((r) => r.id === inbox.resume.id)) return prev;
+              setMsg("Resume uploaded from phone via Netlify Blobs and synced!");
+              setSelected(inbox.resume);
+              setEditData(structuredClone(inbox.resume.extracted_data || {}));
+              return [inbox.resume, ...prev];
+            });
+            return;
+          }
+        } catch {
+          // continue polling cleanly
+        }
+      }
       loadResumes();
-    }, 4000);
+    }, 3500);
     return () => clearInterval(iv);
-  }, [qrOpen]);
+  }, [qrOpen, qrSession?.netlify_serverless, qrSession?.token]);
 
   const handleToggleQr = async () => {
     if (qrOpen) {
@@ -70,11 +91,17 @@ export default function ResumeAnalyserPage() {
     setQrLoading(true);
     setError("");
     try {
-      const data = await api.post("/resumes/mobile-token", {});
+      const data = await api.post("/resumes/mobile-token", {
+        student_name: user?.full_name || "Placement Candidate",
+        email: user?.email || "candidate@placementai.dev",
+      });
       setQrSession(data);
       setQrOpen(true);
     } catch (err) {
-      setError(err.message || "Could not generate QR mobile upload session.");
+      setError(
+        err.message ||
+          "Could not start Phone QR sync. On static Netlify Drag & Drop, deploy via GitHub/Netlify CLI (netlify.toml included) or open your local Wi-Fi URL."
+      );
     } finally {
       setQrLoading(false);
     }

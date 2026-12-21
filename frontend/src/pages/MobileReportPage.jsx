@@ -14,7 +14,23 @@ export default function MobileReportPage() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tok = params.get("token") || "";
+    const packed = params.get("d") || "";
     setToken(tok);
+
+    if (packed) {
+      try {
+        const jsonStr = decodeURIComponent(escape(atob(packed)));
+        const decoded = JSON.parse(jsonStr);
+        setData(decoded);
+        setLoading(false);
+        return;
+      } catch {
+        setError("Invalid embedded mobile report link.");
+        setLoading(false);
+        return;
+      }
+    }
+
     if (!tok) {
       setError("Missing report link token. Scan the QR code on your report page again.");
       setLoading(false);
@@ -33,7 +49,7 @@ export default function MobileReportPage() {
 
   const pdfDownloadUrl = token
     ? `${API_BASE}/reports/mobile-download/${encodeURIComponent(token)}/pdf`
-    : "#";
+    : "";
 
   return (
     <div className="min-h-screen bg-[#090B0E] text-white px-4 py-6 sm:py-10">
@@ -78,14 +94,25 @@ export default function MobileReportPage() {
                 </div>
               </div>
 
-              <a
-                href={pdfDownloadUrl}
-                download
-                className="btn-primary w-full min-h-[48px] text-sm font-bold"
-              >
-                <Download className="w-4 h-4" />
-                Download PDF Report on Phone
-              </a>
+              {pdfDownloadUrl ? (
+                <a
+                  href={pdfDownloadUrl}
+                  download
+                  className="btn-primary w-full min-h-[48px] text-sm font-bold"
+                >
+                  <Download className="w-4 h-4" />
+                  Download PDF Report on Phone
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="btn-primary w-full min-h-[48px] text-sm font-bold"
+                >
+                  <Download className="w-4 h-4" />
+                  Print / Save PDF on Phone
+                </button>
+              )}
 
               <p className="text-xs text-[#D5DAE3] leading-relaxed">
                 {data.report?.executive_summary}

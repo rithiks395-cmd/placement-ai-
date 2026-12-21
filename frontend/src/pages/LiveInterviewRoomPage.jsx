@@ -26,12 +26,64 @@ import { useBodyLanguageAnalyzer } from "../hooks/useBodyLanguageAnalyzer";
 import { useConversationalVoice } from "../hooks/useConversationalVoice";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
+import { sendSimpleReportRelayEmail } from "../services/emailRelay";
 import { evaluateAndReplySimulation } from "../utils/simulationEngine";
 import { Link, useNavigate, useParams } from "../utils/router";
 import { INTERVIEWER_PROFILES, resolveInterviewerProfile } from "../utils/interviewerProfiles";
 
 const FAREWELL_TEXT =
   "Thank you for attending the interview. It was nice speaking with you. Your performance report is being prepared. All the best for your placement preparation.";
+
+async function dispatchAutoReportRelay({
+  storageKey,
+  delivery,
+  sessionObj,
+  reportObj,
+  mobilePath,
+  user,
+  systemStatus,
+}) {
+  if (delivery) {
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify(delivery));
+    } catch {}
+  }
+  if (delivery?.status === "sent") return;
+  const recipient = (delivery?.recipient || user?.email || "").trim();
+  if (!recipient) return;
+
+  const lanPrefix =
+    typeof window !== "undefined" &&
+    systemStatus?.lan_ip &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+      ? `${window.location.protocol}//${systemStatus.lan_ip}${window.location.port ? `:${window.location.port}` : ""}`
+      : typeof window !== "undefined"
+      ? window.location.origin
+      : "";
+
+  const relayRes = await sendSimpleReportRelayEmail({
+    toEmail: recipient,
+    candidateName: user?.full_name || "Candidate",
+    roleTitle: sessionObj?.role_title || "Mock Interview",
+    companyName: sessionObj?.company_name || "General Campus Placement",
+    overallScore: reportObj?.overall_score ?? sessionObj?.overall_score ?? 0,
+    verdict: reportObj?.readiness_verdict || "Interview Complete",
+    summary: reportObj?.executive_summary || "",
+    strengths: reportObj?.strengths || [],
+    improvements: reportObj?.learning_recommendations || [],
+    mobileUrl: mobilePath ? `${lanPrefix}${mobilePath}` : "",
+  });
+  try {
+    sessionStorage.setItem(storageKey, JSON.stringify(relayRes));
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("placement_ai_delivery_updated", {
+          detail: { storageKey, delivery: relayRes },
+        })
+      );
+    }
+  } catch {}
+}
 
 const PROFILE_CATALOG = Object.fromEntries(
   INTERVIEWER_PROFILES.flatMap((p) => {
@@ -246,14 +298,15 @@ export default function LiveInterviewRoomPage() {
             ...prev,
             { id: `bye-${Date.now()}`, speaker: "interviewer", text: bye },
           ]);
-          if (res.email_delivery) {
-            try {
-              sessionStorage.setItem(
-                `placement_ai_delivery_${res.session.id}`,
-                JSON.stringify(res.email_delivery)
-              );
-            } catch {}
-          }
+          dispatchAutoReportRelay({
+            storageKey: `placement_ai_delivery_${res.session.id}`,
+            delivery: res.email_delivery,
+            sessionObj: res.session,
+            reportObj: res.report || res.session,
+            mobilePath: res.mobile_report_path || "",
+            user,
+            systemStatus,
+          }).catch(() => {});
           let moved = false;
           const finishReport = () => {
             if (moved) return;
@@ -271,7 +324,7 @@ export default function LiveInterviewRoomPage() {
         isSubmittingRef.current = false;
       }
     },
-    [answerMode, avatarSession, cameraOn, draftAnswer, elapsed, isSimulationMode, navigate, session?.id, simConfig.role_title, simHint, simStep]
+    [answerMode, avatarSession, cameraOn, draftAnswer, elapsed, isSimulationMode, navigate, session?.id, simConfig.role_title, simHint, simStep, systemStatus, user]
   );
 
   const {
@@ -628,26 +681,35 @@ export default function LiveInterviewRoomPage() {
       })),
     };
     sessionStorage.setItem("placement_ai_demo_report", JSON.stringify(demoPayload));
-    if (user?.email) {
-      api
-        .post("/reports/demo-email", {
-          session: demoPayload.session,
-          report: demoPayload.report,
-          turns: demoPayload.turns,
-          mobile_base_url: window.location.origin,
+    api
+      .post("/reports/demo-email", {
+        session: demoPayload.session,
+        report: demoPayload.report,
+        turns: demoPayload.turns,
+        mobile_base_url: window.location.origin,
+      })
+      .then((res) =>
+        dispatchAutoReportRelay({
+          storageKey: "placement_ai_delivery_demo",
+          delivery: res?.email_delivery,
+          sessionObj: demoPayload.session,
+          reportObj: demoPayload.report,
+          mobilePath: res?.mobile_path || "",
+          user,
+          systemStatus,
         })
-        .then((res) => {
-          if (res?.email_delivery) {
-            try {
-              sessionStorage.setItem(
-                "placement_ai_delivery_demo",
-                JSON.stringify(res.email_delivery)
-              );
-            } catch {}
-          }
+      )
+      .catch(() =>
+        dispatchAutoReportRelay({
+          storageKey: "placement_ai_delivery_demo",
+          delivery: { status: "smtp_not_configured", recipient: user?.email || "" },
+          sessionObj: demoPayload.session,
+          reportObj: demoPayload.report,
+          mobilePath: "",
+          user,
+          systemStatus,
         })
-        .catch(() => {});
-    }
+      );
   };
 
   const handleEndInterview = async () => {
@@ -684,14 +746,15 @@ export default function LiveInterviewRoomPage() {
       const done = await api.post(`/interviews/${session.id}/complete`, {
         visual_metrics: bodySummary,
       });
-      if (done.email_delivery) {
-        try {
-          sessionStorage.setItem(
-            `placement_ai_delivery_${done.id}`,
-            JSON.stringify(done.email_delivery)
-          );
-        } catch {}
-      }
+      dispatchAutoReportRelay({
+        storageKey: `placement_ai_delivery_${done.id}`,
+        delivery: done.email_delivery,
+        sessionObj: done,
+        reportObj: done.report || done,
+        mobilePath: done.mobile_report_path || "",
+        user,
+        systemStatus,
+      }).catch(() => {});
       setEmotion("farewell");
       setInterviewState("completed");
       let moved = false;

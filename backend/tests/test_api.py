@@ -871,7 +871,7 @@ class PlacementAITestSuite(unittest.TestCase):
         self.assertTrue(mob_pdf.content.startswith(b"%PDF-1.4"))
 
         # Honest SMTP status when SMTP_HOST is not configured
-        with patch.dict(os.environ, {"SMTP_DEFAULT_TO": ""}):
+        with patch.dict(os.environ, {"SMTP_HOST": "", "SMTP_PASSWORD": "", "SMTP_DEFAULT_TO": ""}):
             get_settings.cache_clear()
             try:
                 em = self.client.post(f"/api/reports/{sid}/email", headers=headers, json={})

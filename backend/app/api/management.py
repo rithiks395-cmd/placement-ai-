@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.ai_engine.llm_client import LLMClient
-from app.core.config import get_settings
+from app.core.config import get_local_lan_ip, get_settings
 from app.core.deps import get_current_user, get_llm_override_headers, require_roles
 from app.database.session import get_db
 from app.models import (
@@ -39,6 +39,7 @@ def system_status(
         "app_name": settings.app_name,
         "environment": settings.environment,
         "database_dialect": db_dialect,
+        "lan_ip": get_local_lan_ip(),
         "ai_engine": {
             "configured": llm.is_configured(),
             "provider": llm.provider,

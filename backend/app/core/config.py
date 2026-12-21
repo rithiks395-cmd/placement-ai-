@@ -97,3 +97,20 @@ class Settings(BaseModel):
 @lru_cache()
 def get_settings() -> Settings:
     return Settings()
+
+
+def get_local_lan_ip() -> str:
+    """Return this machine's local Wi-Fi/LAN IPv4 address for same-network phone QR access."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return ""

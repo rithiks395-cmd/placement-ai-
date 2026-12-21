@@ -393,6 +393,27 @@ export function handleStaticPreviewRequest(path, method = "GET", body = null) {
     };
   }
   if (cleanPath === "/reports" || cleanPath === "/history") return [];
+  if (cleanPath === "/reports/smtp/status") {
+    return {
+      configured: false,
+      has_password: false,
+      smtp_host: "",
+      smtp_port: 587,
+      smtp_user: "",
+      smtp_default_to: "",
+      recipient_email: getSavedStaticUser()?.email || "",
+      static_host_mode: true,
+    };
+  }
+  if (cleanPath === "/reports/demo-email" && method === "POST") {
+    return {
+      email_delivery: {
+        status: "smtp_not_configured",
+        recipient: body?.recipient_email || getSavedStaticUser()?.email || "",
+        detail: "Static site mode — switching to browser FormSubmit relay...",
+      },
+    };
+  }
   if (cleanPath === "/improvement-plan") return { plan: null };
   if (cleanPath === "/officer/overview" || cleanPath === "/admin/overview") {
     return {

@@ -19,7 +19,37 @@ import QRCodeCard from "../components/common/QRCodeCard";
 import { GlassStatCard, PageReveal } from "../animations/MotionPrimitives";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../services/api";
+import { sendSimpleReportRelayEmail } from "../services/emailRelay";
 import { Link, useNavigate, useParams } from "../utils/router";
+
+function buildEmbeddedMobilePath(detail, user) {
+  try {
+    const compact = {
+      candidate_name: user?.full_name || "Candidate",
+      candidate_email: user?.email || "",
+      session: {
+        role_title: detail?.session?.role_title || "Mock Interview",
+        company_name: detail?.session?.company_name || "Placement Practice",
+        technical_score: detail?.session?.technical_score || 0,
+        relevance_score: detail?.session?.relevance_score || 0,
+        completeness_score: detail?.session?.completeness_score || 0,
+        communication_score: detail?.session?.communication_score || 0,
+        problem_solving_score: detail?.session?.problem_solving_score || 0,
+      },
+      report: {
+        overall_score: detail?.report?.overall_score || 0,
+        readiness_verdict: detail?.report?.readiness_verdict || "Evaluated",
+        executive_summary: detail?.report?.executive_summary || "",
+        strengths: (detail?.report?.strengths || []).slice(0, 4),
+        learning_recommendations: (detail?.report?.learning_recommendations || []).slice(0, 4),
+      },
+    };
+    const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(compact))));
+    return `/mobile-report?d=${encodeURIComponent(encoded)}`;
+  } catch {
+    return "";
+  }
+}
 
 export default function InterviewReportPage() {
   const { sessionId } = useParams();
@@ -105,6 +135,13 @@ export default function InterviewReportPage() {
       // ignore storage errors
     }
 
+    const onDeliveryUpdated = (ev) => {
+      if (ev?.detail?.storageKey === storageKey && ev?.detail?.delivery) {
+        setEmailStatus(ev.detail.delivery);
+      }
+    };
+    window.addEventListener("placement_ai_delivery_updated", onDeliveryUpdated);
+
     api
       .get("/reports/smtp/status")
       .then((s) => {
@@ -128,7 +165,7 @@ export default function InterviewReportPage() {
       })
       .catch(() => {});
 
-    // Automatically generate Phone QR PDF link as soon as report opens
+    // Automatically generate Phone QR PDF link as soon as report opens (with static Netlify Drop fallback)
     if (detail.is_demo || detail.session.id === "demo") {
       api
         .post("/reports/demo-mobile-qr", {
@@ -141,18 +178,33 @@ export default function InterviewReportPage() {
         .then((res) => {
           if (!cancelled) setQrData(res);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled) {
+            const fallbackPath = buildEmbeddedMobilePath(detail, user);
+            if (fallbackPath) {
+              setQrData({ mobile_path: fallbackPath, recipient_email: user?.email || "" });
+            }
+          }
+        });
     } else {
       api
         .get(`/reports/${detail.session.id}/mobile-qr`)
         .then((res) => {
           if (!cancelled) setQrData(res);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled) {
+            const fallbackPath = buildEmbeddedMobilePath(detail, user);
+            if (fallbackPath) {
+              setQrData({ mobile_path: fallbackPath, recipient_email: user?.email || "" });
+            }
+          }
+        });
     }
 
     return () => {
       cancelled = true;
+      window.removeEventListener("placement_ai_delivery_updated", onDeliveryUpdated);
     };
   }, [detail?.session?.id, detail?.is_demo, user?.email]);
 
@@ -175,14 +227,19 @@ export default function InterviewReportPage() {
           : await api.get(`/reports/${detail.session.id}/mobile-qr`);
       setQrData(res);
       setShowQr(true);
-    } catch (err) {
-      setEmailStatus({ status: "failed", detail: err.message });
+    } catch {
+      const fallbackPath = buildEmbeddedMobilePath(detail, user);
+      if (fallbackPath) {
+        setQrData({ mobile_path: fallbackPath, recipient_email: recipientEmail.trim() || user?.email || "" });
+        setShowQr(true);
+      }
     }
   };
 
   const handleSendEmail = async () => {
     if (!detail?.session?.id) return;
     setSendingEmail(true);
+    const targetEmail = (recipientEmail || user?.email || "").trim();
     try {
       const res =
         detail.is_demo || detail.session.id === "demo"
@@ -191,23 +248,73 @@ export default function InterviewReportPage() {
               report: detail.report,
               turns: detail.turns || [],
               mobile_base_url: window.location.origin,
-              recipient_email: recipientEmail.trim(),
+              recipient_email: targetEmail,
             })
           : await api.post(`/reports/${detail.session.id}/email`, {
               mobile_base_url: window.location.origin,
-              recipient_email: recipientEmail.trim(),
+              recipient_email: targetEmail,
             });
-      setEmailStatus(res.email_delivery || null);
       if (res.mobile_path) {
         setQrData((prev) => ({
           ...(prev || {}),
           mobile_path: res.mobile_path,
           token: res.token,
-          recipient_email: recipientEmail.trim() || prev?.recipient_email || user?.email,
+          recipient_email: targetEmail || prev?.recipient_email || user?.email,
         }));
       }
+      if (res.email_delivery?.status === "sent") {
+        setEmailStatus(res.email_delivery);
+        try {
+          sessionStorage.setItem(
+            `placement_ai_delivery_${detail.session.id}`,
+            JSON.stringify(res.email_delivery)
+          );
+        } catch {}
+        return;
+      }
+
+      // If SMTP App Password is absent on backend, send formatted simple report via FormSubmit relay
+      const lanPrefix =
+        systemStatus?.lan_ip &&
+        (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+          ? `${window.location.protocol}//${systemStatus.lan_ip}${window.location.port ? `:${window.location.port}` : ""}`
+          : window.location.origin;
+      const mobileLink = res.mobile_path || qrData?.mobile_path || buildEmbeddedMobilePath(detail, user);
+      const relayResult = await sendSimpleReportRelayEmail({
+        toEmail: res.email_delivery?.recipient || targetEmail,
+        candidateName: user?.full_name || "Candidate",
+        roleTitle: detail.session?.role_title,
+        companyName: detail.session?.company_name,
+        overallScore: detail.report?.overall_score,
+        verdict: detail.report?.readiness_verdict,
+        summary: detail.report?.executive_summary,
+        strengths: detail.report?.strengths,
+        improvements: detail.report?.learning_recommendations,
+        mobileUrl: mobileLink ? `${lanPrefix}${mobileLink}` : "",
+      });
+      setEmailStatus(relayResult);
+      try {
+        sessionStorage.setItem(
+          `placement_ai_delivery_${detail.session.id}`,
+          JSON.stringify(relayResult)
+        );
+      } catch {}
     } catch (err) {
-      setEmailStatus({ status: "failed", detail: err.message });
+      const relayResult = await sendSimpleReportRelayEmail({
+        toEmail: targetEmail,
+        candidateName: user?.full_name || "Candidate",
+        roleTitle: detail.session?.role_title,
+        companyName: detail.session?.company_name,
+        overallScore: detail.report?.overall_score,
+        verdict: detail.report?.readiness_verdict,
+        summary: detail.report?.executive_summary,
+        strengths: detail.report?.strengths,
+        improvements: detail.report?.learning_recommendations,
+        mobileUrl: "",
+      });
+      setEmailStatus(
+        relayResult.status === "failed" ? { status: "failed", detail: err.message } : relayResult
+      );
     } finally {
       setSendingEmail(false);
     }
@@ -366,6 +473,8 @@ export default function InterviewReportPage() {
             className={`rounded-2xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
               emailStatus.status === "sent"
                 ? "bg-[#82F7D8]/12 border-[#82F7D8]/40 text-[#82F7D8]"
+                : emailStatus.status === "activation_required"
+                ? "bg-[#C8FF32]/12 border-[#C8FF32]/45 text-[#C8FF32]"
                 : emailStatus.status === "failed"
                 ? "bg-[#FDA4AF]/12 border-[#FDA4AF]/40 text-[#FDA4AF]"
                 : "bg-[#9D8CFF]/12 border-[#9D8CFF]/40 text-[#D5DAE3]"
