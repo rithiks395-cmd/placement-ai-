@@ -1238,10 +1238,19 @@ export default function LiveInterviewRoomPage() {
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="glass-card rounded-3xl p-6 max-w-sm w-full space-y-4 border border-white/10">
             <h3 className="text-lg font-bold text-white">End Interview Session?</h3>
-            <p className="text-xs text-[#9CA3AF] leading-relaxed">
-              The interviewer will deliver a closing remark and prepare your evaluation report. Are you ready to finish?
-            </p>
-            <div className="flex justify-end gap-2.5 pt-2">
+            {!isSimulationMode && evaluations.length === 0 ? (
+              <p className="text-xs text-[#FDA4AF] leading-relaxed">
+                You haven&apos;t submitted an answer to Question 1 yet. Submit at least one voice or
+                text answer first to generate your AI Performance Report &amp; Phone QR PDF, or exit
+                this session cleanly.
+              </p>
+            ) : (
+              <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                The interviewer will deliver a closing remark and prepare your evaluation report
+                with Phone QR PDF &amp; automatic email dispatch. Are you ready to finish?
+              </p>
+            )}
+            <div className="flex flex-wrap justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 onClick={() => setShowEndConfirm(false)}
@@ -1249,14 +1258,31 @@ export default function LiveInterviewRoomPage() {
               >
                 Continue Interview
               </button>
-              <button
-                type="button"
-                onClick={handleEndInterview}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-rose-500 text-white hover:bg-rose-600 transition-colors"
-              >
-                <PhoneOff className="w-3.5 h-3.5" />
-                Confirm & Generate Report
-              </button>
+              {!isSimulationMode && evaluations.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEndConfirm(false);
+                    stopMic();
+                    stopSpeaking();
+                    stopCamera();
+                    navigate("/interview/setup");
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-rose-500 text-white hover:bg-rose-600 transition-colors"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  Exit Without Report
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleEndInterview}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-rose-500 text-white hover:bg-rose-600 transition-colors"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  Confirm &amp; Generate Report
+                </button>
+              )}
             </div>
           </div>
         </div>

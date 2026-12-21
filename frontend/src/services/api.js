@@ -125,6 +125,18 @@ export async function apiRequest(path, options = {}) {
   return data;
 }
 
+async function saveResponseBlob(res, filename) {
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export const api = {
   get: (path) => apiRequest(path, { method: "GET" }),
   post: (path, body) => apiRequest(path, { method: "POST", body }),
@@ -134,14 +146,10 @@ export const api = {
   upload: (path, formData) => apiRequest(path, { method: "POST", body: formData }),
   downloadBlob: async (path, filename) => {
     const res = await apiRequest(path, { method: "GET", rawResponse: true });
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    await saveResponseBlob(res, filename);
+  },
+  downloadPostBlob: async (path, body, filename) => {
+    const res = await apiRequest(path, { method: "POST", body, rawResponse: true });
+    await saveResponseBlob(res, filename);
   },
 };

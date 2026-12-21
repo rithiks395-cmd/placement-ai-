@@ -3,13 +3,44 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import create_action_token, decode_action_token
 from app.models import InterviewReport, InterviewSession, InterviewTurn, User
 from app.services.email_service import send_interview_report_email
 from app.services.pdf_report import generate_interview_report_pdf
+
+_DEMO_MOBILE_REPORTS: dict[str, dict[str, Any]] = {}
+
+
+def create_demo_mobile_report(
+    *,
+    candidate_name: str,
+    candidate_email: str,
+    session_data: dict[str, Any],
+    report_data: dict[str, Any],
+    turns: list[dict[str, Any]],
+) -> str:
+    """Store an ephemeral demo report bundle in memory for mobile QR PDF viewing."""
+    if len(_DEMO_MOBILE_REPORTS) >= 50:
+        oldest_key = next(iter(_DEMO_MOBILE_REPORTS))
+        _DEMO_MOBILE_REPORTS.pop(oldest_key, None)
+    token = f"demo-{uuid4().hex}"
+    _DEMO_MOBILE_REPORTS[token] = {
+        "candidate_name": candidate_name,
+        "candidate_email": candidate_email,
+        "session": session_data,
+        "report": report_data,
+        "turns": turns,
+    }
+    return token
+
+
+def get_demo_mobile_report(token: str) -> dict[str, Any] | None:
+    return _DEMO_MOBILE_REPORTS.get(token)
 
 
 def serialize_report_bundle(
@@ -122,13 +153,15 @@ def send_session_report_to_user_email(
     user: User,
     db: Session,
     mobile_base_url: str = "",
+    override_email: str = "",
 ) -> dict[str, Any]:
+    recipient = (override_email or get_settings().smtp_default_to or user.email or "").strip()
     bundle = load_session_report_bundle(session_id, db)
     if not bundle:
         return {
             "email_delivery": {
                 "status": "skipped",
-                "recipient": user.email,
+                "recipient": recipient,
                 "detail": "Report not finalized yet.",
             },
             "token": "",
@@ -147,7 +180,7 @@ def send_session_report_to_user_email(
         turns=turn_dicts,
     )
     delivery = send_interview_report_email(
-        to_email=user.email,
+        to_email=recipient,
         candidate_name=user.full_name,
         session_data=session_data,
         report_data=report_data,

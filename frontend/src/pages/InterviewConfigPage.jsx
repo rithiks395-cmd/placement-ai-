@@ -490,10 +490,16 @@ export default function InterviewConfigPage() {
               <button
                 type="button"
                 onClick={launchSimulationDemo}
-                className="btn-secondary px-5 py-3 border-[#C8FF32]/30 text-[#C8FF32]"
+                className={
+                  systemStatus?.ai_engine?.configured
+                    ? "btn-secondary px-4 py-3 text-xs border-white/15 text-[#B4BCC9]"
+                    : "btn-secondary px-5 py-3 border-[#C8FF32]/30 text-[#C8FF32]"
+                }
               >
                 <Sparkles className="w-4 h-4" />
-                Launch Interactive Simulation
+                {systemStatus?.ai_engine?.configured
+                  ? "Offline Scripted Preview"
+                  : "Launch Interactive Simulation"}
               </button>
               <button type="submit" disabled={launching} className="btn-primary px-7 py-3">
                 {launching ? (
@@ -504,7 +510,9 @@ export default function InterviewConfigPage() {
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4" />
-                    Enter Live Human Interview
+                    {systemStatus?.ai_engine?.configured
+                      ? `Enter Live ${systemStatus.ai_engine.provider === "gemini" ? "Gemini" : ""} AI Interview`
+                      : "Enter Live Human Interview"}
                     <Play className="w-4 h-4 fill-current" />
                   </>
                 )}

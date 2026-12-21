@@ -84,8 +84,20 @@ def send_interview_report_email(
             "status": "smtp_not_configured",
             "recipient": recipient,
             "detail": (
-                "Automatic email skipped because SMTP_HOST is not configured on the backend. "
-                "You can still scan the QR code or click Download PDF to save your report."
+                "Automatic email skipped because SMTP Host (e.g. smtp.gmail.com) and Gmail App Password are not set in Settings. "
+                "You can still scan the Phone QR code or click Export PDF Report."
+            ),
+        }
+
+    if ("gmail" in settings.smtp_host.lower() or int(settings.smtp_port) in {465, 587}) and (
+        not settings.smtp_user or not settings.smtp_password
+    ):
+        return {
+            "status": "smtp_not_configured",
+            "recipient": recipient,
+            "detail": (
+                f"SMTP Host ({settings.smtp_host}) needs both Sender Email and a 16-char Google App Password "
+                f"(SMTP_PASSWORD) in Settings to email reports to {recipient}."
             ),
         }
 

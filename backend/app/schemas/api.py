@@ -176,3 +176,32 @@ class QuestionCreate(BaseModel):
 class AdminRoleUpdate(BaseModel):
     role: Literal["student", "officer", "admin"] | None = None
     is_active: bool | None = None
+
+
+class GeneratePlanRequest(BaseModel):
+    role_title: str = "Full Stack Developer"
+    weak_skills: list[str] = Field(default_factory=list)
+
+
+class EmailReportRequest(BaseModel):
+    mobile_base_url: str = ""
+    recipient_email: str = ""
+
+
+class SmtpConfigRequest(BaseModel):
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+    smtp_default_to: str = ""
+    send_test_email: bool = False
+
+
+class DemoEmailReportRequest(BaseModel):
+    session: dict[str, Any] = Field(default_factory=dict)
+    report: dict[str, Any] = Field(default_factory=dict)
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    mobile_base_url: str = ""
+    recipient_email: str = ""

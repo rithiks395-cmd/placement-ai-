@@ -871,10 +871,15 @@ class PlacementAITestSuite(unittest.TestCase):
         self.assertTrue(mob_pdf.content.startswith(b"%PDF-1.4"))
 
         # Honest SMTP status when SMTP_HOST is not configured
-        em = self.client.post(f"/api/reports/{sid}/email", headers=headers, json={})
-        self.assertEqual(em.status_code, 200, em.text)
-        self.assertEqual(em.json()["email_delivery"]["status"], "smtp_not_configured")
-        self.assertEqual(em.json()["email_delivery"]["recipient"], "student@srit.edu")
+        with patch.dict(os.environ, {"SMTP_DEFAULT_TO": ""}):
+            get_settings.cache_clear()
+            try:
+                em = self.client.post(f"/api/reports/{sid}/email", headers=headers, json={})
+                self.assertEqual(em.status_code, 200, em.text)
+                self.assertEqual(em.json()["email_delivery"]["status"], "smtp_not_configured")
+                self.assertEqual(em.json()["email_delivery"]["recipient"], "student@srit.edu")
+            finally:
+                get_settings.cache_clear()
 
     def test_12_multi_interviewer_panel_and_smtp_status(self):
         headers = self._auth_header("student@srit.edu", "Student@123")
@@ -931,6 +936,29 @@ class PlacementAITestSuite(unittest.TestCase):
         smtp = self.client.get("/api/reports/smtp/status", headers=headers)
         self.assertEqual(smtp.status_code, 200)
         self.assertIn("configured", smtp.json())
+
+        demo_payload = {
+            "session": {"id": "demo", "role_title": "Full Stack Developer", "overall_score": 82},
+            "report": {"overall_score": 82, "readiness_verdict": "Interview Ready", "executive_summary": "Solid demo"},
+            "turns": [],
+            "mobile_base_url": "http://localhost:5290",
+            "recipient_email": "demo-candidate@example.com",
+        }
+        demo_email = self.client.post("/api/reports/demo-email", headers=headers, json=demo_payload)
+        self.assertEqual(demo_email.status_code, 200, demo_email.text)
+        demo_data = demo_email.json()
+        self.assertEqual(demo_data["email_delivery"]["recipient"], "demo-candidate@example.com")
+        self.assertTrue(demo_data["token"].startswith("demo-"))
+
+        mview = self.client.get(f"/api/reports/mobile-view/{demo_data['token']}")
+        self.assertEqual(mview.status_code, 200, mview.text)
+        mpdf = self.client.get(f"/api/reports/mobile-download/{demo_data['token']}/pdf")
+        self.assertEqual(mpdf.status_code, 200)
+        self.assertTrue(mpdf.content.startswith(b"%PDF"))
+
+        direct_demo_pdf = self.client.post("/api/reports/demo-pdf", headers=headers, json=demo_payload)
+        self.assertEqual(direct_demo_pdf.status_code, 200)
+        self.assertTrue(direct_demo_pdf.content.startswith(b"%PDF"))
 
 
 if __name__ == "__main__":

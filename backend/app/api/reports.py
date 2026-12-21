@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.ai_engine.engine import PlacementAIEngine
@@ -15,6 +14,12 @@ from app.models import (
     InterviewSession,
     Resume,
     User,
+)
+from app.schemas.api import (
+    DemoEmailReportRequest,
+    EmailReportRequest,
+    GeneratePlanRequest,
+    SmtpConfigRequest,
 )
 from app.services.pdf_report import generate_interview_report_pdf
 
@@ -369,11 +374,6 @@ def get_improvement_plan(
     }
 
 
-class GeneratePlanRequest(BaseModel):
-    role_title: str = "Full Stack Developer"
-    weak_skills: list[str] = []
-
-
 @router.post("/improvement-plan/generate")
 async def generate_plan_now(
     payload: GeneratePlanRequest,
@@ -489,10 +489,6 @@ def get_mobile_report_qr(
     }
 
 
-class EmailReportRequest(BaseModel):
-    mobile_base_url: str = ""
-
-
 @router.post("/reports/{session_id}/email")
 def send_report_email_endpoint(
     session_id: str,
@@ -513,11 +509,13 @@ def send_report_email_endpoint(
 
     recipient_user = db.query(User).filter(User.id == session.user_id).first() or current_user
     base_url = (payload.mobile_base_url if payload else "") or get_settings().frontend_origin
+    override_email = payload.recipient_email.strip() if payload and payload.recipient_email else ""
     return send_session_report_to_user_email(
         session_id=session.id,
         user=recipient_user,
         db=db,
         mobile_base_url=base_url,
+        override_email=override_email,
     )
 
 
@@ -525,8 +523,18 @@ def send_report_email_endpoint(
 def get_mobile_report_view(token: str, db: Session = Depends(get_db)):
     from app.services.report_delivery import (
         decode_mobile_report_token,
+        get_demo_mobile_report,
         load_session_report_bundle,
     )
+
+    if token.startswith("demo-"):
+        demo = get_demo_mobile_report(token)
+        if not demo:
+            raise HTTPException(status_code=404, detail="Demo mobile report expired or not found.")
+        return {
+            **demo,
+            "pdf_download_path": f"/api/reports/mobile-download/{token}/pdf",
+        }
 
     try:
         claims = decode_mobile_report_token(token)
@@ -554,11 +562,27 @@ def get_mobile_report_view(token: str, db: Session = Depends(get_db)):
 
 @router.get("/reports/mobile-download/{token}/pdf")
 def download_mobile_report_pdf(token: str, db: Session = Depends(get_db)):
-    from fastapi import Response
     from app.services.report_delivery import (
         build_pdf_for_session,
         decode_mobile_report_token,
+        get_demo_mobile_report,
     )
+
+    if token.startswith("demo-"):
+        demo = get_demo_mobile_report(token)
+        if not demo:
+            raise HTTPException(status_code=404, detail="Demo mobile report expired or not found.")
+        pdf_bytes = generate_interview_report_pdf(
+            candidate_name=demo.get("candidate_name") or "Candidate",
+            session_data=demo.get("session") or {"role_title": "AI Mock Interview"},
+            report_data=demo.get("report") or {"overall_score": 0},
+            turns=demo.get("turns") or [],
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="placement-ai-report-demo.pdf"'},
+        )
 
     try:
         claims = decode_mobile_report_token(token)
@@ -591,29 +615,23 @@ def download_mobile_report_pdf(token: str, db: Session = Depends(get_db)):
     )
 
 
-class SmtpConfigRequest(BaseModel):
-    smtp_host: str = ""
-    smtp_port: int = 587
-    smtp_user: str = ""
-    smtp_password: str = ""
-    smtp_from: str = ""
-    smtp_use_tls: bool = True
-    send_test_email: bool = False
-
-
 @router.get("/reports/smtp/status")
 def get_smtp_status(current_user: User = Depends(get_current_user)):
     from app.core.config import get_settings
 
     s = get_settings()
+    needs_auth = "gmail" in (s.smtp_host or "").lower() or int(s.smtp_port or 587) in {465, 587}
+    has_creds = bool(s.smtp_password) if needs_auth else True
     return {
-        "configured": bool(s.smtp_host and (s.smtp_user or s.smtp_from)),
+        "configured": bool(s.smtp_host and (s.smtp_user or s.smtp_from) and has_creds),
+        "has_password": bool(s.smtp_password),
         "smtp_host": s.smtp_host,
         "smtp_port": s.smtp_port,
         "smtp_user": s.smtp_user,
         "smtp_from": s.smtp_from or s.smtp_user,
         "smtp_use_tls": s.smtp_use_tls,
-        "recipient_email": current_user.email,
+        "smtp_default_to": s.smtp_default_to,
+        "recipient_email": (s.smtp_default_to or current_user.email).strip(),
     }
 
 
@@ -633,6 +651,7 @@ def save_smtp_config(
         "SMTP_USER": payload.smtp_user.strip(),
         "SMTP_FROM": (payload.smtp_from or payload.smtp_user).strip(),
         "SMTP_USE_TLS": "true" if payload.smtp_use_tls else "false",
+        "SMTP_DEFAULT_TO": payload.smtp_default_to.strip(),
     }
     if payload.smtp_password:
         updates["SMTP_PASSWORD"] = payload.smtp_password.strip()
@@ -659,11 +678,15 @@ def save_smtp_config(
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
     get_settings.cache_clear()
+    s = get_settings()
+    needs_auth = "gmail" in (s.smtp_host or "").lower() or int(s.smtp_port or 587) in {465, 587}
+    has_creds = bool(s.smtp_password) if needs_auth else True
 
+    recipient = (updates["SMTP_DEFAULT_TO"] or current_user.email).strip()
     test_result = None
     if payload.send_test_email and updates["SMTP_HOST"]:
         test_result = send_interview_report_email(
-            to_email=current_user.email,
+            to_email=recipient,
             candidate_name=current_user.full_name,
             session_data={"id": "smtp-check", "role_title": "SMTP Connectivity Verification", "company_name": "PLACEMENT AI"},
             report_data={
@@ -678,16 +701,57 @@ def save_smtp_config(
 
     return {
         "saved": True,
-        "configured": bool(updates["SMTP_HOST"]),
+        "configured": bool(s.smtp_host and (s.smtp_user or s.smtp_from) and has_creds),
+        "has_password": bool(s.smtp_password),
+        "recipient_email": recipient,
         "test_delivery": test_result,
     }
 
 
-class DemoEmailReportRequest(BaseModel):
-    session: dict[str, Any] = {}
-    report: dict[str, Any] = {}
-    turns: list[dict[str, Any]] = []
-    mobile_base_url: str = ""
+@router.post("/reports/demo-mobile-qr")
+def create_demo_mobile_qr(
+    payload: DemoEmailReportRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.core.config import get_settings
+    from app.services.report_delivery import create_demo_mobile_report
+
+    recipient = (
+        payload.recipient_email
+        or get_settings().smtp_default_to
+        or current_user.email
+    ).strip()
+    token = create_demo_mobile_report(
+        candidate_name=current_user.full_name,
+        candidate_email=recipient,
+        session_data=payload.session or {"id": "demo", "role_title": "AI Mock Interview"},
+        report_data=payload.report or {"overall_score": 0},
+        turns=payload.turns or [],
+    )
+    return {
+        "token": token,
+        "mobile_path": f"/mobile-report?token={token}",
+        "pdf_api_path": f"/api/reports/mobile-download/{token}/pdf",
+        "recipient_email": recipient,
+    }
+
+
+@router.post("/reports/demo-pdf")
+def download_demo_report_pdf(
+    payload: DemoEmailReportRequest,
+    current_user: User = Depends(get_current_user),
+):
+    pdf_bytes = generate_interview_report_pdf(
+        candidate_name=current_user.full_name,
+        session_data=payload.session or {"id": "demo", "role_title": "AI Mock Interview"},
+        report_data=payload.report or {"overall_score": 0},
+        turns=payload.turns or [],
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="placement-ai-report-demo.pdf"'},
+    )
 
 
 @router.post("/reports/demo-email")
@@ -695,20 +759,46 @@ def send_demo_report_email(
     payload: DemoEmailReportRequest,
     current_user: User = Depends(get_current_user),
 ):
+    from app.core.config import get_settings
     from app.services.email_service import send_interview_report_email
-    from app.services.pdf_report import generate_interview_report_pdf
+    from app.services.report_delivery import create_demo_mobile_report
+
+    recipient = (
+        payload.recipient_email
+        or get_settings().smtp_default_to
+        or current_user.email
+    ).strip()
+    session_data = payload.session or {"id": "demo", "role_title": "AI Mock Interview"}
+    report_data = payload.report or {"overall_score": 0}
+    turns = payload.turns or []
+
+    token = create_demo_mobile_report(
+        candidate_name=current_user.full_name,
+        candidate_email=recipient,
+        session_data=session_data,
+        report_data=report_data,
+        turns=turns,
+    )
+    mobile_path = f"/mobile-report?token={token}"
+    base = payload.mobile_base_url or get_settings().frontend_origin
+    mobile_url = f"{base.rstrip('/')}{mobile_path}" if base else ""
 
     pdf_bytes = generate_interview_report_pdf(
         candidate_name=current_user.full_name,
-        session_data=payload.session or {"role_title": "AI Mock Interview"},
-        report_data=payload.report or {"overall_score": 0},
-        turns=payload.turns or [],
+        session_data=session_data,
+        report_data=report_data,
+        turns=turns,
     )
     delivery = send_interview_report_email(
-        to_email=current_user.email,
+        to_email=recipient,
         candidate_name=current_user.full_name,
-        session_data=payload.session or {"id": "demo", "role_title": "AI Mock Interview"},
-        report_data=payload.report or {"overall_score": 0},
+        session_data=session_data,
+        report_data=report_data,
         pdf_bytes=pdf_bytes,
+        mobile_report_url=mobile_url,
     )
-    return {"email_delivery": delivery}
+    return {
+        "email_delivery": delivery,
+        "token": token,
+        "mobile_path": mobile_path,
+    }

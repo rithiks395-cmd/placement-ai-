@@ -24,15 +24,16 @@ import { Link, useNavigate, useParams } from "../utils/router";
 export default function InterviewReportPage() {
   const { sessionId } = useParams();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, systemStatus } = useAuth();
   const [reportsList, setReportsList] = useState([]);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [qrData, setQrData] = useState(null);
-  const [showQr, setShowQr] = useState(false);
+  const [showQr, setShowQr] = useState(true);
   const [emailStatus, setEmailStatus] = useState(null);
   const [sendingEmail, setSendingEmail] = useState(false);
+  const [recipientEmail, setRecipientEmail] = useState("");
 
   useEffect(() => {
     setLoading(true);
@@ -67,16 +68,25 @@ export default function InterviewReportPage() {
 
   const handleDownloadPdf = async () => {
     if (!detail?.session?.id) return;
-    if (detail.is_demo || detail.session.id === "demo") {
-      window.print();
-      return;
-    }
     setDownloading(true);
     try {
-      await api.downloadBlob(
-        `/reports/${detail.session.id}/pdf`,
-        `placement-ai-report-${detail.session.id.slice(0, 8)}.pdf`
-      );
+      if (detail.is_demo || detail.session.id === "demo") {
+        await api.downloadPostBlob(
+          "/reports/demo-pdf",
+          {
+            session: detail.session,
+            report: detail.report,
+            turns: detail.turns || [],
+            recipient_email: recipientEmail.trim(),
+          },
+          "placement-ai-report-demo.pdf"
+        );
+      } else {
+        await api.downloadBlob(
+          `/reports/${detail.session.id}/pdf`,
+          `placement-ai-report-${detail.session.id.slice(0, 8)}.pdf`
+        );
+      }
     } finally {
       setDownloading(false);
     }
@@ -84,40 +94,85 @@ export default function InterviewReportPage() {
 
   useEffect(() => {
     if (!detail?.session?.id) return;
+    let cancelled = false;
+    const storageKey = `placement_ai_delivery_${detail.session.id}`;
     try {
-      const saved = sessionStorage.getItem(`placement_ai_delivery_${detail.session.id}`);
+      const saved = sessionStorage.getItem(storageKey);
       if (saved) {
         setEmailStatus(JSON.parse(saved));
-        return;
-      }
-      if (!detail.is_demo && detail.session.id !== "demo") {
-        api
-          .get("/reports/smtp/status")
-          .then((s) => {
-            if (!s.configured) {
-              setEmailStatus({
-                status: "smtp_not_configured",
-                recipient: s.recipient_email || user?.email || "",
-                detail:
-                  "SMTP_HOST is not set yet. Add Gmail App Password in Settings to auto-email PDF reports on interview completion.",
-              });
-            }
-          })
-          .catch(() => {});
       }
     } catch {
       // ignore storage errors
     }
+
+    api
+      .get("/reports/smtp/status")
+      .then((s) => {
+        if (cancelled) return;
+        const target = s.recipient_email || user?.email || "";
+        setRecipientEmail((prev) => prev || target);
+        try {
+          if (!sessionStorage.getItem(storageKey) && !s.configured) {
+            setEmailStatus({
+              status: "smtp_not_configured",
+              recipient: target,
+              detail:
+                "SMTP_HOST is not set yet. Add Gmail App Password in Settings to auto-email PDF reports to " +
+                (target || "your account") +
+                ". Phone QR download is ready right below.",
+            });
+          }
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+
+    // Automatically generate Phone QR PDF link as soon as report opens
+    if (detail.is_demo || detail.session.id === "demo") {
+      api
+        .post("/reports/demo-mobile-qr", {
+          session: detail.session,
+          report: detail.report,
+          turns: detail.turns || [],
+          mobile_base_url: window.location.origin,
+          recipient_email: recipientEmail.trim(),
+        })
+        .then((res) => {
+          if (!cancelled) setQrData(res);
+        })
+        .catch(() => {});
+    } else {
+      api
+        .get(`/reports/${detail.session.id}/mobile-qr`)
+        .then((res) => {
+          if (!cancelled) setQrData(res);
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, [detail?.session?.id, detail?.is_demo, user?.email]);
 
   const handleTogglePhoneQr = async () => {
-    if (!detail?.session?.id || detail.is_demo) return;
+    if (!detail?.session?.id) return;
     if (showQr) {
       setShowQr(false);
       return;
     }
     try {
-      const res = await api.get(`/reports/${detail.session.id}/mobile-qr`);
+      const res =
+        detail.is_demo || detail.session.id === "demo"
+          ? await api.post("/reports/demo-mobile-qr", {
+              session: detail.session,
+              report: detail.report,
+              turns: detail.turns || [],
+              mobile_base_url: window.location.origin,
+              recipient_email: recipientEmail.trim(),
+            })
+          : await api.get(`/reports/${detail.session.id}/mobile-qr`);
       setQrData(res);
       setShowQr(true);
     } catch (err) {
@@ -126,18 +181,29 @@ export default function InterviewReportPage() {
   };
 
   const handleSendEmail = async () => {
-    if (!detail?.session?.id || detail.is_demo) return;
+    if (!detail?.session?.id) return;
     setSendingEmail(true);
     try {
-      const res = await api.post(`/reports/${detail.session.id}/email`, {
-        mobile_base_url: window.location.origin,
-      });
+      const res =
+        detail.is_demo || detail.session.id === "demo"
+          ? await api.post("/reports/demo-email", {
+              session: detail.session,
+              report: detail.report,
+              turns: detail.turns || [],
+              mobile_base_url: window.location.origin,
+              recipient_email: recipientEmail.trim(),
+            })
+          : await api.post(`/reports/${detail.session.id}/email`, {
+              mobile_base_url: window.location.origin,
+              recipient_email: recipientEmail.trim(),
+            });
       setEmailStatus(res.email_delivery || null);
       if (res.mobile_path) {
         setQrData((prev) => ({
           ...(prev || {}),
           mobile_path: res.mobile_path,
           token: res.token,
+          recipient_email: recipientEmail.trim() || prev?.recipient_email || user?.email,
         }));
       }
     } catch (err) {
@@ -200,8 +266,22 @@ export default function InterviewReportPage() {
     >
       <PageReveal className="space-y-6">
         {detail.is_demo && (
-          <div className="rounded-2xl border border-amber-600/35 bg-amber-500/15 px-5 py-3.5 text-xs text-amber-200">
-            <strong>DEMO SIMULATION REPORT:</strong> This report summarizes your local Demo Mode interview flow. Connect a live LLM key (<code className="text-[#C8FF32]">GEMINI_API_KEY</code> or <code className="text-[#C8FF32]">OPENAI_API_KEY</code>) for real LLM evaluation and server-generated PDF export.
+          <div className="rounded-2xl border border-amber-600/35 bg-amber-500/15 px-5 py-3.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>OFFLINE SIMULATION PREVIEW:</strong>{" "}
+              {systemStatus?.ai_engine?.configured ? (
+                <>
+                  Your live <code className="text-[#C8FF32]">{systemStatus.ai_engine.provider}</code> AI engine (
+                  <code className="text-[#C8FF32]">{systemStatus.ai_engine.model}</code>) is active. Use{" "}
+                  <strong>Start AI Interview &rarr; Enter Live Gemini AI Interview</strong> for dynamic AI evaluation.
+                </>
+              ) : (
+                <>
+                  Connect a live LLM key (<code className="text-[#C8FF32]">GEMINI_API_KEY</code> or{" "}
+                  <code className="text-[#C8FF32]">OPENAI_API_KEY</code>) in Settings for live AI evaluation.
+                </>
+              )}
+            </span>
           </div>
         )}
         <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-3 text-xs text-[#9CA3AF]">
@@ -247,31 +327,37 @@ export default function InterviewReportPage() {
               <Download className="w-4 h-4" />
               {downloading ? "Generating PDF..." : "Export PDF Report"}
             </button>
-            {!detail?.is_demo && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleTogglePhoneQr}
-                  className="btn-secondary text-xs sm:text-sm min-h-[44px] border-[#9D8CFF]/45 text-[#B9ADFF]"
-                >
-                  <QrCode className="w-4 h-4 text-[#9D8CFF]" />
-                  {showQr ? "Hide Phone QR" : "Phone QR PDF"}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSendEmail}
-                  disabled={sendingEmail}
-                  className="btn-secondary text-xs sm:text-sm min-h-[44px]"
-                >
-                  {sendingEmail ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-[#C8FF32]" />
-                  ) : (
-                    <Mail className="w-4 h-4 text-[#82F7D8]" />
-                  )}
-                  Email to {user?.email || "Account"}
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={handleTogglePhoneQr}
+              className="btn-secondary text-xs sm:text-sm min-h-[44px] border-[#9D8CFF]/45 text-[#B9ADFF]"
+            >
+              <QrCode className="w-4 h-4 text-[#9D8CFF]" />
+              {showQr ? "Hide Phone QR" : "Phone QR PDF"}
+            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="email"
+                value={recipientEmail}
+                onChange={(e) => setRecipientEmail(e.target.value)}
+                placeholder={user?.email || "student@college.edu"}
+                aria-label="Report delivery email"
+                className="input-field text-xs py-2.5 px-3 w-52 min-h-[44px]"
+              />
+              <button
+                type="button"
+                onClick={handleSendEmail}
+                disabled={sendingEmail}
+                className="btn-secondary text-xs sm:text-sm min-h-[44px]"
+              >
+                {sendingEmail ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[#C8FF32]" />
+                ) : (
+                  <Mail className="w-4 h-4 text-[#82F7D8]" />
+                )}
+                Send Email
+              </button>
+            </div>
           </div>
         </div>
 

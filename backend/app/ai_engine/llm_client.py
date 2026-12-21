@@ -129,10 +129,17 @@ class LLMClient:
     async def _call_gemini(
         self, system_prompt: str, user_prompt: str, temperature: float
     ) -> str:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent"
-        )
+        fallback_order = [
+            self.model,
+            "gemini-flash-lite-latest",
+            "gemini-3-flash-preview",
+            "gemini-flash-latest",
+        ]
+        models_to_try: list[str] = []
+        for m in fallback_order:
+            if m and m not in models_to_try:
+                models_to_try.append(m)
+
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -145,11 +152,29 @@ class LLMClient:
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key,
         }
-        data = await self._post_json_with_retry(url, headers, payload, "Gemini")
-        try:
-            return data["candidates"][0]["content"]["parts"][0]["text"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise AIProviderError(f"Unexpected Gemini response payload: {data}") from exc
+
+        last_err: AIProviderError | None = None
+        for idx, candidate_model in enumerate(models_to_try):
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{candidate_model}:generateContent"
+            )
+            try:
+                data = await self._post_json_with_retry(url, headers, payload, "Gemini")
+                try:
+                    return data["candidates"][0]["content"]["parts"][0]["text"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise AIProviderError(f"Unexpected Gemini response payload: {data}") from exc
+            except AIProviderError as exc:
+                last_err = exc
+                msg = str(exc)
+                retryable_across_models = any(
+                    marker in msg for marker in ("(429)", "(404)", "(503)", "Timeout")
+                )
+                if retryable_across_models and idx < len(models_to_try) - 1:
+                    continue
+                raise
+        raise last_err or AIProviderError("Gemini request failed across available models.")
 
     async def _call_openai_compatible(
         self, system_prompt: str, user_prompt: str, temperature: float

@@ -25,6 +25,7 @@ export default function SettingsPage() {
     smtp_user: "",
     smtp_password: "",
     smtp_use_tls: true,
+    smtp_default_to: "",
     configured: false,
   });
   const [savingSmtp, setSavingSmtp] = useState(false);
@@ -39,10 +40,12 @@ export default function SettingsPage() {
       .then((s) =>
         setSmtp((prev) => ({
           ...prev,
-          smtp_host: s.smtp_host || "",
+          smtp_host: s.smtp_host || (s.smtp_user ? "smtp.gmail.com" : ""),
           smtp_port: s.smtp_port || 587,
           smtp_user: s.smtp_user || "",
           smtp_use_tls: s.smtp_use_tls ?? true,
+          smtp_default_to: s.smtp_default_to || "",
+          has_password: Boolean(s.has_password),
           configured: Boolean(s.configured),
         }))
       )
@@ -53,15 +56,30 @@ export default function SettingsPage() {
     e?.preventDefault?.();
     setErr("");
     setMsg("");
+    const effectiveHost =
+      smtp.smtp_host.trim() || (smtp.smtp_user.includes("@") ? "smtp.gmail.com" : "");
+    if (sendTest && effectiveHost && !smtp.smtp_password.trim() && !smtp.has_password) {
+      setErr(
+        "Gmail / Google Workspace SMTP requires a 16-character Google App Password (myaccount.google.com/apppasswords with 2-Step Verification enabled). Normal Gmail passwords are blocked by Google."
+      );
+      return;
+    }
     setSavingSmtp(true);
     try {
       const res = await api.post("/reports/smtp/config", {
         ...smtp,
+        smtp_host: effectiveHost,
         smtp_port: Number(smtp.smtp_port || 587),
         smtp_from: smtp.smtp_user,
         send_test_email: sendTest,
       });
-      setSmtp((prev) => ({ ...prev, configured: Boolean(res.configured), smtp_password: "" }));
+      setSmtp((prev) => ({
+        ...prev,
+        smtp_host: effectiveHost,
+        configured: Boolean(res.configured),
+        has_password: prev.has_password || Boolean(smtp.smtp_password.trim()),
+        smtp_password: "",
+      }));
       if (res.test_delivery) {
         if (res.test_delivery.status === "sent") {
           setMsg(res.test_delivery.detail);
@@ -100,7 +118,16 @@ export default function SettingsPage() {
 
   const saveSessionKey = async (e) => {
     e.preventDefault();
-    setSessionLlmConfig({ provider, model, apiKey });
+    const trimmedKey = apiKey.trim();
+    const effectiveProvider = trimmedKey.startsWith("AQ.") || trimmedKey.startsWith("AIza")
+      ? "gemini"
+      : provider;
+    const effectiveModel = effectiveProvider === "gemini" && (!model || model.startsWith("gpt"))
+      ? "gemini-flash-latest"
+      : model;
+    if (effectiveProvider !== provider) setProvider(effectiveProvider);
+    if (effectiveModel !== model) setModel(effectiveModel);
+    setSessionLlmConfig({ provider: effectiveProvider, model: effectiveModel, apiKey: trimmedKey });
     await refreshSystemStatus();
     setMsg("Session AI provider settings updated.");
   };
@@ -276,13 +303,13 @@ export default function SettingsPage() {
           </div>
           <p className="text-xs text-[#9CA3AF]">
             Reports automatically email a PDF summary to{" "}
-            <strong className="text-white">{user?.email}</strong> right when an interview ends.{" "}
+            <strong className="text-white">{smtp.smtp_default_to || user?.email}</strong> right when an interview ends.{" "}
             Status:{" "}
             <span className={smtp.configured ? "text-[#82F7D8] font-semibold" : "text-[#FDA4AF] font-semibold"}>
               {smtp.configured ? "Configured & Active" : "Not Configured Yet"}
             </span>
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <input
               type="text"
               value={smtp.smtp_host}
@@ -300,7 +327,14 @@ export default function SettingsPage() {
             <input
               type="email"
               value={smtp.smtp_user}
-              onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })}
+              onChange={(e) => {
+                const val = e.target.value;
+                setSmtp((prev) => ({
+                  ...prev,
+                  smtp_user: val,
+                  smtp_host: prev.smtp_host || (val.includes("@") ? "smtp.gmail.com" : ""),
+                }));
+              }}
               placeholder="Sender Email (your@gmail.com)"
               className="input-field text-xs"
             />
@@ -311,10 +345,35 @@ export default function SettingsPage() {
               placeholder="16-char Gmail App Password"
               className="input-field text-xs"
             />
+            <input
+              type="email"
+              value={smtp.smtp_default_to}
+              onChange={(e) => setSmtp({ ...smtp, smtp_default_to: e.target.value })}
+              placeholder="Recipient Override (optional)"
+              className="input-field text-xs"
+            />
           </div>
+          {!smtp.configured && (
+            <div className="rounded-xl border border-[#C8FF32]/25 bg-[#C8FF32]/5 px-3.5 py-2.5 text-[11px] text-[#D5DAE3] leading-relaxed">
+              <strong className="text-[#C8FF32]">Gmail / Google Workspace (e.g. @psgpolytech.ac.in):</strong>{" "}
+              Use SMTP Host <code className="text-white">smtp.gmail.com</code>, Port <code className="text-white">587</code>,
+              and generate a <strong>16-character App Password</strong> inside{" "}
+              <a
+                href="https://myaccount.google.com/apppasswords"
+                target="_blank"
+                rel="noreferrer"
+                className="text-[#82F7D8] underline"
+              >
+                myaccount.google.com/apppasswords
+              </a>{" "}
+              (requires 2-Step Verification; normal Google password is blocked by Google SMTP).
+            </div>
+          )}
           <div className="flex flex-wrap gap-3">
             <button type="submit" disabled={savingSmtp} className="btn-primary text-xs">
-              {savingSmtp ? "Testing & Saving..." : `Save & Send Test Email to ${user?.email || "Account"}`}
+              {savingSmtp
+                ? "Testing & Saving..."
+                : `Save & Send Test Email to ${smtp.smtp_default_to || user?.email || "Account"}`}
             </button>
             <button
               type="button"

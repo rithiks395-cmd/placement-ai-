@@ -70,6 +70,7 @@ class Settings(BaseModel):
     smtp_use_tls: bool = Field(
         default_factory=lambda: os.getenv("SMTP_USE_TLS", "true").lower() not in {"0", "false", "no"}
     )
+    smtp_default_to: str = Field(default_factory=lambda: os.getenv("SMTP_DEFAULT_TO", ""))
 
     max_resume_size_mb: int = int(os.getenv("MAX_RESUME_SIZE_MB", "5"))
     upload_dir: str = os.getenv(
@@ -82,7 +83,10 @@ class Settings(BaseModel):
     def resolve_llm_key(self, override_key: str | None = None, override_provider: str | None = None) -> tuple[str, str]:
         provider = (override_provider or self.llm_provider).lower()
         if override_key and override_key.strip():
-            return provider, override_key.strip()
+            key = override_key.strip()
+            if key.startswith(("AQ.", "AIza")) and provider in {"", "openai", "openai_compatible", "gemini"}:
+                return "gemini", key
+            return provider, key
         if provider == "gemini":
             return provider, (self.gemini_api_key or self.llm_api_key).strip()
         if provider == "openai":
